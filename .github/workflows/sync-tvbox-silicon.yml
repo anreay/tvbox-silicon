@@ -1,0 +1,62 @@
+name: Sync‑fork tvbox‑silicon from jo32
+on:
+  # UTC 0点 = 北京时间08:00，每天执行；可修改cron
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch: # 支持手动点按钮测试
+
+env:
+  UPSTREAM_REPO: "jo32/tvbox-silicon"
+  UPSTREAM_BRANCH: "main"
+  TARGET_BRANCH: "main" # 你的fork仓库同步目标分支
+
+jobs:
+  sync:
+    runs-on: ubuntu‑latest
+    steps:
+      - name: 检测上游仓库是否存在
+        id: check_upstream_exist
+        run: |
+          RESP=$(curl -s -o /dev/null -w "%{http_code}" https://api.github.com/repos/${{ env.UPSTREAM_REPO }})
+          echo "HTTP_STATUS=$RESP" >> $GITHUB_ENV
+          if [ "$RESP" = "404" ]; then
+            echo "upstream_not_found=true" >> $GITHUB_OUTPUT
+          else
+            echo "upstream_not_found=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: 上游404，禁用本定时同步任务
+        if: steps.check_upstream_exist.outputs.upstream_not_found == 'true'
+        run: |
+          echo "上游 jo32/tvbox‑silicon 不存在(404)，关闭同步Workflow，停止每日检查"
+          gh workflow disable .github/workflows/sync‑upstream.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 检出自己fork仓库代码
+        if: steps.check_upstream_exist.outputs.upstream_not_found == 'false'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch‑depth: 0
+
+      - name: 添加上游远程源，拉取上游提交
+        if: steps.check_upstream_exist.outputs.upstream_not_found == 'false'
+        run: |
+          git remote add upstream https://github.com/${{ env.UPSTREAM_REPO }}.git
+          git fetch upstream ${{ env.UPSTREAM_BRANCH }}
+          LOCAL=$(git rev‑parse ${{ env.TARGET_BRANCH }})
+          UPSTREAM=$(git rev‑parse upstream/${{ env.UPSTREAM_BRANCH }})
+          echo "LOCAL_COMMIT=$LOCAL"
+          echo "UPSTREAM_COMMIT=$UPSTREAM"
+          if [ "$LOCAL" != "$UPSTREAM" ]; then
+            echo "has_update=true" >> $GITHUB_ENV
+          else
+            echo "has_update=false" >> $GITHUB_ENV
+          fi
+
+      - name: 存在更新，强制覆盖同步到fork
+        if: env.has_update == 'true'
+        run: |
+          git reset --hard upstream/${{ env.UPSTREAM_BRANCH }}
+          git push origin ${{ env.TARGET_BRANCH }} --force
