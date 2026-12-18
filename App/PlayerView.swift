@@ -136,6 +136,7 @@ struct PlaybackView: View {
     @AppStorage(VideoEnhancement.hdrKey) private var convertsToHDR = false
     #if os(tvOS)
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     /// The speed picked for this title (#3813), which the session can change as an episode begins.
     private var playbackSpeed: Float { session.chosenSpeed }
     /// Picture › Fill Screen, kept like the iPhone's Fit and Fill (#3737): a choice held only by this screen went back to
@@ -246,9 +247,19 @@ struct PlaybackView: View {
                     PlaybackInfoPanel(session: session)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .transition(.opacity)
+                } else {
+                    // The drive gave its transcoded copy, not the file: said once, as it starts. Not over the info
+                    // panel, which has the same line.
+                    DriveCopyNotice(session: session, top: 0)
                 }
             }
+            .animation(.smooth(duration: 0.25), value: session.driveCopyNotice)
             .animation(.easeInOut(duration: 0.3), value: transportBar.visible)
+            // The network speed line (#2261): in the title-safe corner across from the info panel, with or without the bar.
+            if showsNetworkSpeed && session.error == nil {
+                PlaybackSpeedReadout(session: session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
             // Where the transport bar's title would be: the picture stays clear in the middle.
             Group {
                 if backArmed {
@@ -351,6 +362,7 @@ struct PlaybackView: View {
         #endif
         .onAppear {
             #if os(macOS)
+            macRemote.step = { [store, session, channel] back in store.step(back: back, from: channel, session: session) }
             macRemote.start(session, title: channel.name)
             #endif
             #if os(iOS)
@@ -462,7 +474,10 @@ struct PlaybackView: View {
         .onChange(of: session.catalogDanmaku.enabled) { _, value in showsDanmaku = value }
         #if os(macOS)
         .onChange(of: session.paused) { _, _ in macRemote.refresh(session, title: nil) }
-        .onChange(of: channel) { _, channel in macRemote.refresh(session, title: channel.name) }
+        .onChange(of: channel) { _, channel in
+            macRemote.step = { [store, session] back in store.step(back: back, from: channel, session: session) }
+            macRemote.refresh(session, title: channel.name)
+        }
         #endif
         .onDisappear {
             #if os(macOS)
@@ -2125,6 +2140,9 @@ private struct NativePlayerView: UIViewControllerRepresentable {
         let info = info
         more.append(UIAction(title: L10n.text("Show Video Info"), image: MenuIcon.uiImage("info.circle"),
                              state: info.wrappedValue ? .on : .off) { _ in info.wrappedValue.toggle() })
+        let speedOn = UserDefaults.standard.bool(forKey: NetworkSpeedReadout.key)
+        more.append(UIAction(title: L10n.text("Show Network Speed"), image: MenuIcon.uiImage("speedometer"),
+                             state: speedOn ? .on : .off) { _ in UserDefaults.standard.set(!speedOn, forKey: NetworkSpeedReadout.key) })
         // Our Audio goes on the bar, after the subtitle files, while the bar has room for it and More: behind More nobody
         // found the track details, only AVKit's language-only list. On a full bar it leads More.
         if let audioMenu {
@@ -3141,6 +3159,8 @@ private struct DesktopPlaybackView: View {
     @State private var showsDanmakuSettings = false
     @State private var showsSubtitleSettings = false
     @State private var showsSkip = false
+    /// The TV sign-in that plays this Quark or UC file's original instead of the drive's compressed copy.
+    @State private var tvSignIn: CloudDriveQRLogin.Drive?
     @State private var showsEpisodes = false
     /// Subtitle & Sound Sync (`SyncPanel`), over the picture at the top.
     @State private var showsSync = false
@@ -3148,6 +3168,7 @@ private struct DesktopPlaybackView: View {
     /// The live channel's program guide (#4170).
     @State private var showsGuide = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     /// Devices with Yingxia open, for the Play On button; and the one the video was sent to.
     @State private var tvBrowser = PlayOnBrowser()
     @State private var playingOn: String?
@@ -3247,9 +3268,21 @@ private struct DesktopPlaybackView: View {
                             .padding(.leading, 16).padding(.top, 60)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .transition(.opacity)
+                    } else if playingOn == nil {
+                        // The drive gave its transcoded copy, not the file: said once, as it starts. Not over the
+                        // info panel, which has the same line.
+                        DriveCopyNotice(session: session, top: showsChrome ? 60 : 16)
                     }
                 }
                 .animation(.easeOut(duration: 0.2), value: showsChrome)
+                .animation(.smooth(duration: 0.25), value: session.driveCopyNotice)
+                // The network speed line (#2261): the top corner across from the info panel, under the buttons while they show.
+                if showsNetworkSpeed && session.error == nil && playingOn == nil {
+                    PlaybackSpeedReadout(session: session)
+                        .padding(.trailing, 16).padding(.top, showsChrome ? 60 : 16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .animation(.easeOut(duration: 0.2), value: showsChrome)
+                }
                 // Over the picture, clear of the subtitles at the bottom, which the viewer watches while syncing.
                 Group {
                     if showsSync && session.error == nil && playingOn == nil {
@@ -3360,6 +3393,7 @@ private struct DesktopPlaybackView: View {
         }
         .sheet(isPresented: $showsSubtitleSettings) { SubtitleSettingsSheet() }
         .sheet(isPresented: $showsSkip) { EpisodeSkipSettingsView(session: session).environment(store) }
+        .driveTVSignIn($tvSignIn) {}
         // Do not stop PiP here: hiding the window for Picture in Picture (`orderOut`) must leave the floating window
         // playing (#2533, #2318). `PlayerWindowController.windowWillClose` stops PiP when the window actually closes.
         .onDisappear { idle.detach(); window.volumeHUD.hide(); tvBrowser.stop(); CastController.shared.detach(); clock.detach() }
@@ -3646,14 +3680,14 @@ private struct DesktopPlaybackView: View {
     private var optionsMenu: some View {
         DesktopOptionsMenu(channel: channel, session: session, window: window, frames: frames, playsElsewhere: playingOn != nil,
                            fillsFrame: $fillsFrame, pictureAspect: $pictureAspect, floats: $floats, showsSkip: $showsSkip, showsSubtitleSettings: $showsSubtitleSettings, showsSync: $showsSync,
-                           importsSubtitleFile: $importsSubtitleFile, asksSubtitleAddress: $asksSubtitleAddress, searchesSubtitles: $searchesSubtitles, subtitleSlot: $subtitleSlot)
+                           importsSubtitleFile: $importsSubtitleFile, asksSubtitleAddress: $asksSubtitleAddress, searchesSubtitles: $searchesSubtitles, subtitleSlot: $subtitleSlot, tvSignIn: $tvSignIn)
             .equatable()
     }
 
     private var optionsContextMenu: some View {
         DesktopOptionsMenu(channel: channel, session: session, window: window, frames: frames, playsElsewhere: playingOn != nil,
                            fillsFrame: $fillsFrame, pictureAspect: $pictureAspect, floats: $floats, showsSkip: $showsSkip, showsSubtitleSettings: $showsSubtitleSettings, showsSync: $showsSync,
-                           importsSubtitleFile: $importsSubtitleFile, asksSubtitleAddress: $asksSubtitleAddress, searchesSubtitles: $searchesSubtitles, subtitleSlot: $subtitleSlot,
+                           importsSubtitleFile: $importsSubtitleFile, asksSubtitleAddress: $asksSubtitleAddress, searchesSubtitles: $searchesSubtitles, subtitleSlot: $subtitleSlot, tvSignIn: $tvSignIn,
                            asContextMenu: true)
             .equatable()
     }
@@ -3721,10 +3755,12 @@ private struct DesktopOptionsMenu: View, Equatable {
     @Binding var asksSubtitleAddress: Bool
     @Binding var searchesSubtitles: Bool
     @Binding var subtitleSlot: ExternalSubtitles.Slot
+    @Binding var tvSignIn: CloudDriveQRLogin.Drive?
     var asContextMenu = false
     @AppStorage(VideoEnhancement.smoothKey) private var smoothsVideo = false
     @AppStorage(VideoEnhancement.hdrKey) private var convertsToHDR = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     @StoredSetting(PlaybackTags.key) private var showsTags = true
     @StoredSetting(PlayerStatusBadge.macKey) private var showsStatus = false
     @StoredSetting(BatteryPercentage.key) private var batteryPercentage = false
@@ -3772,6 +3808,7 @@ private struct DesktopOptionsMenu: View, Equatable {
         .pickerStyle(.menu)
         Toggle(L10n.text("Float on Top"), isOn: $floats)
         Toggle(L10n.text("Show Video Info"), isOn: $showsPlaybackInfo)
+        Toggle(L10n.text("Show Network Speed"), isOn: $showsNetworkSpeed)
         Toggle(L10n.text("Show Video Tags"), isOn: $showsTags)
         // Only in full screen, where the menu bar's clock and battery are hidden (#3327).
         Toggle(L10n.text("Show Time and Battery in Full Screen"), isOn: $showsStatus)
@@ -3785,6 +3822,12 @@ private struct DesktopOptionsMenu: View, Equatable {
         // The source's qualities (原画, 代理…, #2371) and the stream's own.
         if PlayerQualityItems.offered(channel, session) {
             Menu(L10n.text("Quality")) { PlayerQualityItems(channel: channel, session: session) }
+        }
+        // A Quark or UC file playing as the drive's compressed copy: its TV sign-in plays the original.
+        if session.playsDriveCopy, let drive = DriveTVSignIn.offered(for: channel) {
+            Section(L10n.text("Playing a compressed copy")) {
+                Button { tvSignIn = drive } label: { Label(L10n.text("Play Original Quality…"), menuIcon: "tv") }
+            }
         }
         // Audio with full TrackLabel details: AVPlayerView's own menu names tracks by language alone, so several
         // Chinese tracks all read "中文" (#2204).
@@ -4203,7 +4246,8 @@ extension Store {
     Task { [weak store, weak session] in
         while let store, let session, store.playing == channel, store.precacheNext, store.autoPlayNext {
             if session.duration > 0, session.position >= session.duration * Double(store.precacheProgress) / 100 {
-                store.precacheNextAhead(after: channel, position: session.position, duration: session.duration)
+                store.precacheNextAhead(after: channel, position: session.position, duration: session.duration,
+                                        bytesPerSecond: session.transfer.required)
             }
             try? await Task.sleep(for: .seconds(5))
         }
@@ -4236,6 +4280,9 @@ struct PlaybackInfoPanel: View {
     let session: PlaybackSession
     @State private var info = PlaybackInfo()
     @State private var sampler = PlaybackInfoSampler()
+    /// Hide Video Info After (#3035): seconds it stays each time it shows, 0 for as long as it shows.
+    @StoredSetting(PlaybackInfoHide.key) private var hideAfter = 0.0
+    @State private var expired = false
 
     private struct Row: Identifiable { let id: String; let text: String }
 
@@ -4244,6 +4291,8 @@ struct PlaybackInfoPanel: View {
                     Row(id: "speedometer", text: info.network() ?? ""),
                     // The file's size, where it's known (#3636).
                     Row(id: "doc", text: info.file() ?? ""),
+                    // A drive's transcoded copy plays, not the file: what the file had is gone (Dolby Vision, HDR).
+                    Row(id: "icloud.slash", text: info.driveCopy ?? ""),
                     // A reminder that this play won't be in the history (#3021).
                     Row(id: "eye.slash", text: Incognito.shared.isOn ? L10n.text("Incognito: not saved to history") : "")].filter { !$0.text.isEmpty }
         VStack(alignment: .leading, spacing: Metrics.spacing) {
@@ -4265,14 +4314,18 @@ struct PlaybackInfoPanel: View {
         .shadow(color: .black.opacity(0.8), radius: Metrics.edge * 2.5, y: Metrics.edge)
         .shadow(color: .black.opacity(0.55), radius: Metrics.edge * 8)
         .drawingGroup()
-        .opacity(rows.isEmpty ? 0 : 1)
+        .opacity(rows.isEmpty || expired ? 0 : 1)
         .animation(.smooth(duration: 0.25), value: rows.map(\.id))
+        .animation(.smooth(duration: 0.4), value: expired)
         .environment(\.colorScheme, .dark)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("player.info")
         .task {
+            let shown = ContinuousClock.now
             while !Task.isCancelled {
+                // Gone after the chosen time: nothing more is read until it shows again.
+                if hideAfter > 0, ContinuousClock.now - shown >= .seconds(hideAfter) { expired = true; return }
                 await refresh()
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -4289,6 +4342,44 @@ struct PlaybackInfoPanel: View {
         static let font: CGFloat = 21, spacing: CGFloat = 6, padding: CGFloat = 14, icon: CGFloat = 28, edge: CGFloat = 1.4
         #else
         static let font: CGFloat = 11.5, spacing: CGFloat = 3, padding: CGFloat = 8, icon: CGFloat = 15, edge: CGFloat = 0.8
+        #endif
+    }
+}
+
+/// Settings › Playback › Show Network Speed (#2261, #6831): what arrives and what the video plays at, on one small line
+/// in a corner of the picture, apart from the full Video Info. It reads the session's own once-a-second transfer
+/// sample (every engine fills it), so it asks the network for nothing and redraws at most once a second.
+struct PlaybackSpeedReadout: View {
+    let session: PlaybackSession
+    @State private var text: String?
+
+    var body: some View {
+        Text(text ?? " ")
+            .font(.system(size: Metrics.font, weight: .medium)).monospacedDigit()
+            .foregroundStyle(.white.opacity(0.92))
+            .lineLimit(1)
+            // Each letter outlined, as the info panel's lines are (#5376): readable over a white scene without a box.
+            .shadow(color: .black, radius: Metrics.edge)
+            .shadow(color: .black.opacity(0.7), radius: Metrics.edge * 4)
+            .opacity(text == nil ? 0 : 1)
+            .environment(\.colorScheme, .dark)
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("player.networkSpeed")
+            .task {
+                while !Task.isCancelled {
+                    let transfer = session.transfer
+                    let next = NetworkSpeedReadout.text(bitrate: transfer.required.map { $0 * 8 }, download: transfer.bytesPerSecond)
+                    if next != text { text = next }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+    }
+
+    private enum Metrics {
+        #if os(tvOS)
+        static let font: CGFloat = 21, edge: CGFloat = 1.4
+        #else
+        static let font: CGFloat = 11.5, edge: CGFloat = 0.8
         #endif
     }
 }
@@ -4391,7 +4482,8 @@ struct PlaybackBadgeRow: View {
     var incognito = false
 
     var body: some View {
-        // Each badge on its own small glass tile, apart from the others (spacing 0: tiles never blend).
+        // Each badge on its own small tile, apart from the others (spacing 0: tiles never blend);
+        // glass, unless Classic controls, where the tile is just the picture and its shadow.
         GlassGroup(spacing: 0) {
             HStack(spacing: Metrics.spacing * scale) {
                 if incognito {
@@ -4405,6 +4497,7 @@ struct PlaybackBadgeRow: View {
             }
         }
         // Over a picture, dark glass in light mode too (Settings' preview): light glass washed the badges out.
+        // Classic controls have no glass to darken; the scheme only reaches the glass tile.
         .environment(\.colorScheme, .dark)
     }
 
@@ -4435,7 +4528,7 @@ struct PlaybackBadgeRow: View {
                         .offset(y: height * (shown.bottom - shown.top) / 2)
                         .frame(height: height)
                         .padding(.horizontal, Metrics.tileInset * scale).padding(.vertical, Metrics.tileInset * 0.6 * scale)
-                        .glassSurface(.regular, in: RoundedRectangle(cornerRadius: Metrics.corner * scale, style: .continuous))
+                        .playerSurface(.regular, in: RoundedRectangle(cornerRadius: Metrics.corner * scale, style: .continuous))
                 } else {
                     Color.clear.frame(width: 0, height: height)
                 }
@@ -4458,7 +4551,8 @@ struct PlaybackBadgeRow: View {
 
     private enum Metrics {
         // The pictures' drawn height (BadgePicture trims their margins; thin tips stand into the tile's vertical
-        // padding, `tileInset * 0.6`), a little taller than the tags' capitals, and the glass tile around each.
+        // padding, `tileInset * 0.6`), a little taller than the tags' capitals, and the tile around each
+        // (glass, or just the padding under Classic controls).
         #if os(tvOS)
         static let height: CGFloat = 24, spacing: CGFloat = 10, tileInset: CGFloat = 10, corner: CGFloat = 10
         #else
@@ -4487,7 +4581,10 @@ struct PlaybackTagRow: View {
             }
         }
         .font(.system(size: Metrics.font * scale, weight: .semibold)).monospacedDigit()
-        .lineLimit(1)
+        // Upright, the row shares its width with the title logo and the tags truncated one by one
+        // ("H2…", "25…", #7214): shrink the type to fit before truncating. Where the row fits
+        // (sideways, tvOS, Settings' preview) nothing changes.
+        .lineLimit(1).minimumScaleFactor(0.6)
     }
 
     /// A kind's capsule in the colorful style.
@@ -4758,7 +4855,10 @@ struct ReplayProgressBar: View {
         next.transferFunction = picture?.transferFunction
         next.hardwareDecoding = picture?.codec.map(Self.decodesInHardware)
         next.dolbyVisionProfile = picture?.dolbyVisionProfile
-        if let asset = item.asset as? AVURLAsset { next.droppedDolbyVisionProfile = Remux.droppedDolbyVision(asset.url) }
+        if let asset = item.asset as? AVURLAsset {
+            next.droppedDolbyVisionProfile = Remux.droppedDolbyVision(asset.url)
+            next.dolbyVisionLayer = Remux.dolbyVisionSource(asset.url)?.layer
+        }
         // The track's own rate; the measured one (a stream that declares none) wanders around it. A streamed MP4 can
         // declare about 1 fps (a 4K drama showed "1FPS"): no video plays that slowly, so then the measured one.
         let held = measuredRate?.item == ObjectIdentifier(item) ? measuredRate?.rate : nil
@@ -4783,6 +4883,7 @@ struct ReplayProgressBar: View {
         let declared = (picture?.dataRate ?? 0) + (sound?.dataRate ?? 0)
         next.bitrate = session.transfer.required.map { $0 * 8 } ?? (declared > 0 ? declared : nil)
         next.download = session.transfer.bytesPerSecond
+        next.driveCopy = session.driveCopy?.summary
         return next
     }
 
@@ -4802,8 +4903,13 @@ struct ReplayProgressBar: View {
         next.channels = media.channels
         next.sampleRate = media.sampleRate
         next.fileSize = media.fileSize
+        next.dolbyVisionProfile = media.dolbyVisionProfile
+        next.droppedDolbyVisionProfile = media.droppedDolbyVisionProfile
+        next.dolbyVisionLayer = media.dolbyVisionLayer
+        next.dolbyVisionComposed = media.dolbyVisionComposed
         next.bitrate = session.transfer.required.map { $0 * 8 }
         next.download = session.transfer.bytesPerSecond
+        next.driveCopy = session.driveCopy?.summary
         return next
     }
 
@@ -5164,6 +5270,9 @@ private extension View {
 @MainActor final class MacNowPlaying {
     private var targets: [(MPRemoteCommand, Any)] = []
     private var jumps: NSObjectProtocol?
+    /// The player's Previous and Next (`Store.step`) for the channel on screen, for the keyboard's previous and next
+    /// keys (#5412); set again whenever the channel changes.
+    var step: ((_ back: Bool) -> PlayerStep?)?
 
     func start(_ session: PlaybackSession, title: String) {
         guard targets.isEmpty else { return }
@@ -5187,6 +5296,19 @@ private extension View {
         commands.skipBackwardCommand.preferredIntervals = [10]
         on(commands.skipForwardCommand) { $0.skip(10) }
         on(commands.skipBackwardCommand) { $0.skip(-10) }
+        // ⏮ and ⏭ on the keyboard: the previous or next episode, file or channel, as the player's own buttons.
+        for back in [true, false] {
+            let command = back ? commands.previousTrackCommand : commands.nextTrackCommand
+            command.isEnabled = true
+            let target = command.addTarget { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let step = self?.step?(back), !step.busy else { return .noSuchContent }
+                    step.go()
+                    return .success
+                }
+            }
+            targets.append((command, target))
+        }
         // A seek from the scrubber or the keyboard moves the clock the system extrapolates from the last rate.
         jumps = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: nil, queue: .main) { [weak self, weak session] note in
             let jumped = (note.object as? AVPlayerItem).map(ObjectIdentifier.init)
@@ -5225,3 +5347,33 @@ private extension View {
     }
 }
 #endif
+
+/// Said once as a drive's transcoded copy starts, for a few seconds at the top of the picture: the drive gave its copy,
+/// not the file, and why ("Quark only gave its transcoded copy: it refused the original (download size limit).").
+struct DriveCopyNotice: View {
+    let session: PlaybackSession
+    var top: CGFloat = 16
+    var body: some View {
+        if let notice = session.driveCopyNotice {
+            HStack(spacing: 10) {
+                Image(systemName: "icloud.slash").foregroundStyle(.orange)
+                Text(notice).fixedSize(horizontal: false, vertical: true)
+            }
+            #if os(tvOS)
+            .font(.callout.weight(.semibold))
+            .padding(.horizontal, 24).padding(.vertical, 14)
+            #else
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            #endif
+            .foregroundStyle(.white)
+            .playerSurface(.regular, in: Capsule(), backed: true)
+            .frame(maxWidth: 640)
+            .padding(.horizontal, 20).padding(.top, top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .transition(.opacity)
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("player.driveCopyNotice")
+        }
+    }
+}

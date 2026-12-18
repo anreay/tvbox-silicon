@@ -46,6 +46,8 @@ struct MobilePlayerView: View {
     @State private var importsSubtitleFile = false
     @State private var asksSubtitleAddress = false
     @State private var searchesSubtitles = false
+    /// The TV sign-in that plays this Quark or UC file's original instead of the drive's compressed copy.
+    @State private var tvSignIn: CloudDriveQRLogin.Drive?
     @State private var subtitleSlot = ExternalSubtitles.Slot.primary
     @State private var nowPlaying = VideoNowPlaying()
     /// Save Frame in the options (#1342).
@@ -91,6 +93,8 @@ struct MobilePlayerView: View {
         guard var content = waiting else { return nil }
         let episodes = $showsEpisodes, channels = $showsChannels, inChannelList = content.linesInChannelList
         content.openLines = { if inChannelList { channels.wrappedValue = true } else { episodes.wrappedValue = true } }
+        // A stall's words keep off the controls' bottom rows while they show (`PlaybackWaitContent.controlsTop`).
+        if chromeVisible && !locked && showsTransport && topRowBottom > 0 { content.controlsTop = topRowBottom }
         return content
     }
     /// The player menus' structure, frozen when a menu opens: a track, quality or comment arriving while the
@@ -158,8 +162,11 @@ struct MobilePlayerView: View {
     @State private var scrubbingBar = false
     @StoredSetting(SpeedBoost.key) private var holdSpeed = SpeedBoost.standard
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
+    @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     /// The full-screen top row's height, which the info panel keeps clear of while the controls show.
     @State private var topRowHeight: CGFloat = 44
+    /// Where the full-screen top row ends, from the top of the screen (the wait's words go under it).
+    @State private var topRowBottom: CGFloat = 0
     /// Double taps on a side skip (YouTube); the run's total shows on that side for a moment.
     @State private var taps = PictureTaps()
     @State private var skipped: (forward: Bool, total: Double)?
@@ -363,6 +370,22 @@ struct MobilePlayerView: View {
                     .padding(.top, inline ? 0 : topRowHeight + 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .transition(.opacity)
+            } else if !pip.active && playingOn == nil {
+                // The drive gave its transcoded copy, not the file: said once, as it starts. Not over the info panel,
+                // which has the same line.
+                DriveCopyNotice(session: session, top: inline ? 8 : topRowHeight + 12)
+                    .animation(.smooth(duration: 0.25), value: session.driveCopyNotice)
+            }
+            // The network speed line (#2261): the top corner across from the info panel, under the top row while the
+            // controls show, and up in the corner while they don't, so it stays while the picture plays.
+            if showsNetworkSpeed && session.error == nil && !pip.active && playingOn == nil {
+                PlaybackSpeedReadout(session: session)
+                    .padding(inline ? 8 : 16)
+                    // Under the time and battery when Always Show keeps them in that corner.
+                    .padding(.top, inline ? 0 : chromeVisible && !locked ? topRowHeight + 12
+                             : showsStatus && alwaysShowsStatus ? 40 : 0)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .animation(.smooth(duration: 0.25), value: chromeVisible)
             }
             // Faded out, the controls take no touches (a view at opacity 0 isn't hit). Hit testing isn't turned off as they
             // fade: on iOS 17 that closes a menu opened from them, so the Subtitles menu shut 3 s after the last tap (#1449).
@@ -523,6 +546,7 @@ struct MobilePlayerView: View {
                 .presentationBackgroundInteraction(.enabled)
                 .presentationBackground(.clear)
         }
+        .driveTVSignIn($tvSignIn) {}
         // A sheet or prompt over the player holds the controls, as the seek bar does while held (#2341).
         .onChange(of: presentationOpen) { _, open in hold(open) }
     }
@@ -541,7 +565,7 @@ struct MobilePlayerView: View {
     /// is presented" (`keyboardEnabled`).
     private var presentationOpen: Bool {
         showsDanmakuList || showsDanmakuSettings || showsSubtitleSettings || showsSkip || showsEpisodes || showsChannels || showsGuide
-            || importsSubtitleFile || asksSubtitleAddress || searchesSubtitles
+            || importsSubtitleFile || asksSubtitleAddress || searchesSubtitles || tvSignIn != nil
     }
 
     private func keyboardAction(_ action: PlaybackKeyboard.Action) {
@@ -1267,6 +1291,7 @@ struct MobilePlayerView: View {
         }
         .simultaneousGesture(TapGesture().onEnded { keepChrome() })
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { topRowHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { topRowBottom = $0 }
     }
 
     /// Which picture shortcuts fit beside Back in upright full screen without overflowing the top row.
@@ -1374,7 +1399,7 @@ struct MobilePlayerView: View {
                     Image(systemName: pip.active ? "pip.exit" : "pip.enter").font(.playerGlyph).frame(width: 24, height: 24)
                 }
                 .chromeButton()
-                .disabled(!pip.possible && !pip.active)
+                .disabled(!pip.canStart)
                 .accessibilityLabel(L10n.text("Picture in Picture"))
                 .accessibilityIdentifier("player.pip")
             }
@@ -1507,6 +1532,13 @@ struct MobilePlayerView: View {
                 }
                 .accessibilityIdentifier("player.qualityOptions")
             }
+            // A Quark or UC file playing as the drive's compressed copy: its TV sign-in plays the original.
+            if session.playsDriveCopy, let drive = DriveTVSignIn.offered(for: channel) {
+                Section(L10n.text("Playing a compressed copy")) {
+                    Button { tvSignIn = drive } label: { Label(L10n.text("Play Original Quality…"), menuIcon: "tv") }
+                        .accessibilityIdentifier("player.tvSignIn")
+                }
+            }
             if pictureSwitches {
                 Section(L10n.text("Picture")) {
                     if VideoEnhancement.canSmooth { Toggle(isOn: $smoothsVideo) { Label(L10n.text("Smooth Motion (60 fps)"), systemImage: "film.stack") } }
@@ -1596,6 +1628,7 @@ struct MobilePlayerView: View {
                 .accessibilityIdentifier("player.saveFrame")
             Group {
                 Toggle(isOn: $showsPlaybackInfo) { Label(L10n.text("Show Video Info"), menuIcon: "info.circle") }
+                Toggle(isOn: $showsNetworkSpeed) { Label(L10n.text("Show Network Speed"), menuIcon: "speedometer") }
                 if !inline {
                     Toggle(isOn: $showsTags) { Label(L10n.text("Show Video Tags"), menuIcon: "tag") }
                     Toggle(isOn: $showsStatus) { Label(L10n.text("Show Time and Battery"), menuIcon: "battery.75percent") }
@@ -1995,7 +2028,7 @@ struct WatchCoverBackdrop: View {
     var body: some View {
         ZStack {
             Color.black
-            PosterImage(url: poster, headers: headers)
+            PosterImage(url: poster, headers: headers, symbol: nil)
                 .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 .blur(radius: 24).scaleEffect(1.2)
                 .overlay(Color.black.opacity(0.35))
@@ -2997,6 +3030,16 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
     var active: Bool { state.active }
     /// The window is up over the app (started from the player's button): the player screen can go while it floats.
     var floating: Bool { state.floating }
+    /// Whether the manual button can open the window. AVKit reports a sample-buffer source as impossible until its
+    /// first frame has been drawn, but that frame is drawn only once a start is asked for (#7338, #7368): let the tap
+    /// ask for it instead of leaving an enabled-looking button dead while danmaku is on.
+    var canStart: Bool {
+        guard let controller else { return false }
+        if controller.isPictureInPictureActive { return true }
+        if possible { return true }
+        guard let feed = feed as? OverlayPictureInPictureFeed, feed.session?.player.currentItem != nil else { return false }
+        return true
+    }
     /// The view of the layer the window shows, kept for a player screen opened again while it floats.
     private(set) var layerView: PlayerLayerUIView? {
         get { avKit.layerView }
@@ -3022,6 +3065,8 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
         set { avKit.wanted = newValue }
     }
     @ObservationIgnored private let avKit = AVKitParts()
+    /// The last refusal to open the window, logged once (`failedToStartPictureInPictureWithError`).
+    @ObservationIgnored private var lastFailure: (detail: String, at: Date)?
     /// The feed was started as the app was about to leave, for a window that may open on its own (`leaving`).
     @ObservationIgnored private var primed = false
     /// Settings › Playback › Picture in Picture: off, leaving the app doesn't start it.
@@ -3108,8 +3153,7 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
             return
         }
         view.overlayLayer = (wanted as? OverlayPictureInPictureFeed)?.displayLayer
-        let controller = AVPictureInPictureController(contentSource: wanted.map { .init(sampleBufferDisplayLayer: $0.displayLayer, playbackDelegate: $0) }
-                                                      ?? .init(playerLayer: layer))
+        let controller = AVPictureInPictureController(contentSource: wanted?.contentSource ?? .init(playerLayer: layer))
         use(wanted)
         controller.delegate = self
         // Leaving the app while a video plays carries on in Picture in Picture, as AVKit's own player did, unless
@@ -3131,7 +3175,12 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
             wanted = nil
         case .mpv:
             guard let mpv = session.mpv else { wanted = nil; break }
-            if (wanted as? MPVPictureInPictureFeed)?.playback !== mpv { wanted = MPVPictureInPictureFeed(session: session, playback: mpv) }
+            // AetherEngine plays in the same slot, with a picture of its own (`AetherPictureInPictureFeed`).
+            if mpv.engine == .aether {
+                if (wanted as? AetherPictureInPictureFeed)?.playback !== mpv { wanted = AetherPictureInPictureFeed(session: session, playback: mpv) }
+            } else if (wanted as? MPVPictureInPictureFeed)?.playback !== mpv {
+                wanted = MPVPictureInPictureFeed(session: session, playback: mpv)
+            }
         case .overlays:
             if let same = wanted as? OverlayPictureInPictureFeed, same.session === session {
                 same.showsDanmaku = showsDanmaku
@@ -3149,9 +3198,14 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
         guard let controller, !controller.isPictureInPictureActive else { return }
         let current = controller.contentSource
         if let wanted {
-            guard current?.sampleBufferDisplayLayer !== wanted.displayLayer else { return use(wanted) }
+            guard !wanted.shows(current) else { return use(wanted) }
             layerView?.overlayLayer = (wanted as? OverlayPictureInPictureFeed)?.displayLayer
-            controller.contentSource = .init(sampleBufferDisplayLayer: wanted.displayLayer, playbackDelegate: wanted)
+            if let content = wanted.contentSource {
+                controller.contentSource = content
+            } else if let layer = layerView?.playerLayer, current?.playerLayer !== layer {
+                // No picture yet (AetherEngine still loading): the player's layer until it has one (`onSourceChange`).
+                controller.contentSource = .init(playerLayer: layer)
+            }
         } else {
             layerView?.overlayLayer = nil
             guard let layer = layerView?.playerLayer, current?.playerLayer !== layer else { return use(nil) }
@@ -3165,26 +3219,47 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
     private func use(_ next: PictureInPictureFeed?) {
         guard next !== feed else { return }
         feed?.onPlaybackChange = nil
+        feed?.onSourceChange = nil
         feed = next
         next?.onPlaybackChange = { [weak self] in self?.controller?.invalidatePlaybackState() }
+        next?.onSourceChange = { [weak self] in self?.install() }
     }
 
     func toggle() {
         guard let controller else { return }
         if controller.isPictureInPictureActive {
             controller.stopPictureInPicture()
-        } else {
-            state.beginManualStart()
-            // Frames with the subtitles drawn in are on their way before the window asks for its first.
-            feed?.willStart()
-            guard let feed, !feed.hasPicture else { return controller.startPictureInPicture() }
-            // A window can't open on a layer with no picture in it yet: AVKit refuses at once (PGPegasusErrorDomain -1003,
-            // #7127). The layer drawing subtitles and danmaku gets its first frame a moment after `willStart`.
-            Task { [weak self] in
-                for _ in 0..<20 where !feed.hasPicture { try? await Task.sleep(for: .milliseconds(25)) }
-                guard let self, self.feed === feed, let controller = self.controller, !controller.isPictureInPictureActive else { return }
-                controller.startPictureInPicture()
+            return
+        }
+        state.beginManualStart()
+        guard let feed else {
+            // The player's layer already carries AVKit's picture: no frame to prime.
+            controller.startPictureInPicture()
+            return
+        }
+        // Frames with the subtitles and danmaku drawn in are on their way before the window asks for its first.
+        feed.willStart()
+        // A window can't open on a source with no picture yet: AVKit refuses at once (PGPegasusErrorDomain -1003,
+        // #7127). The overlay feed draws its first frame after `willStart`, and the controller flips
+        // `isPictureInPicturePossible` once that frame is in the layer. Wait for both, or the tap dies (#7338, #7368).
+        Task { [weak self] in
+            for _ in 0..<20 where !feed.hasPicture || !controller.isPictureInPicturePossible {
+                try? await Task.sleep(for: .milliseconds(25))
             }
+            guard let self else { return }
+            guard self.feed === feed else {
+                // The source changed while waiting: this feed is no longer used, give its priming back.
+                feed.didStop()
+                return
+            }
+            guard !controller.isPictureInPictureActive else { return }
+            guard feed.hasPicture, controller.isPictureInPicturePossible else {
+                // Nothing opened: undo the priming so a later start doesn't keep its background policy or queue.
+                feed.didStop()
+                self.state.didFailToStart()
+                return
+            }
+            controller.startPictureInPicture()
         }
     }
 
@@ -3244,6 +3319,9 @@ private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesC
             self?.state.didFailToStart()
             self?.feed?.didStop()
             self?.install()
+            // Once per failure, not once per tap on the button: the same refusal again within a minute says nothing new.
+            guard let self, self.lastFailure?.detail != detail || Date().timeIntervalSince(self.lastFailure?.at ?? .distantPast) > 60 else { return }
+            self.lastFailure = (detail, Date())
             Diagnostics.shared.record(.warning, "player", "Picture in Picture failed: \(detail)")
         }
     }
