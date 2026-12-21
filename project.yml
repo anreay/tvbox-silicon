@@ -107,7 +107,7 @@ targetTemplates:
       properties:
         CFBundleDisplayName: Yingxia
         CFBundleDevelopmentRegion: en
-        CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja]
+        CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja, ko]
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: Connect to the local media and subscription services you configure, find Yingxia on your other devices, and receive links you send from a phone.
