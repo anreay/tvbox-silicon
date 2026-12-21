@@ -43,6 +43,7 @@
 		0C0C1635A470DA8991B733D8 /* NovelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BE5A64DD9AFC394655A1A1 /* NovelDetailView.swift */; };
 		0C95000B36C5B15AF33D6C8C /* Capstone.txt in Resources */ = {isa = PBXBuildFile; fileRef = E84A48E8E87E4B3CC3DCDA8C /* Capstone.txt */; };
 		0CADCCD060FFDF4608DA02A8 /* AetherLibavfilter.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 40CC4C55735E8D4B77F4C902 /* AetherLibavfilter.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		0DB5B9BA1C56C7BCF0E305B6 /* LocalPro.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795D142E4E7B2B234129B8F9 /* LocalPro.swift */; };
 		0DB8E3B8CC95CC01F3EE04EE /* MusicFloatingLyrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37752DF1BEA58F9BACB79E19 /* MusicFloatingLyrics.swift */; };
 		0DBE87B8AE1936F2B3A4E608 /* MusicPlaylistArrange.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B4BB9EA6DA7FFCDA5BD50DA /* MusicPlaylistArrange.swift */; };
 		0E4E794F3153B6206D1B3F57 /* WatchNowSourceRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92042D86041AAF9DD6F58E71 /* WatchNowSourceRows.swift */; };
@@ -666,6 +667,7 @@
 		B5DCC83D47D5AEB70A55028D /* RuntimeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2075419FEF0E1C161A31A9F0 /* RuntimeView.swift */; };
 		B5FD9C25661DB2D0930B2A3B /* CloudPosterViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F975966BD8829710491AF56 /* CloudPosterViews.swift */; };
 		B60CAF5EDCF535BBCFB484FF /* PlayerChannels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4764F84335D39C05AED00CE9 /* PlayerChannels.swift */; };
+		B645C0A680E5D6A58384802C /* LocalPro.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795D142E4E7B2B234129B8F9 /* LocalPro.swift */; };
 		B6C486D931AC62E81A8D4E76 /* MangaQA.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0894F8B5758D4C02A76BCD8E /* MangaQA.swift */; };
 		B6DB97E85E5243947A92BB5C /* AetherLibzimg.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 87F7ADCC1DE490DA1435E16A /* AetherLibzimg.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B6F5E96C38E9273C7F229A77 /* AetherLibavcodec.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 78809B44550E3B732CE2AC11 /* AetherLibavcodec.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -887,6 +889,7 @@
 		FA6CC845EF0E0E913AA393E8 /* DanmakuSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91355F9A371572D91388ED36 /* DanmakuSettingsView.swift */; };
 		FA820ECE634F6CE935A25E2B /* AppIcons.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5194EB255D269658DD7A81E3 /* AppIcons.xcassets */; };
 		FA8B587D9D8860C0AC21ABD5 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 4AF41DB8DD88A4FACE380494 /* Localizable.strings */; };
+		FB56D97DA5580CBE7C36A35E /* LocalPro.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795D142E4E7B2B234129B8F9 /* LocalPro.swift */; };
 		FB8E62058391515ACBA2976C /* TopShelfSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54B675F34E8A2461DF48D3AC /* TopShelfSnapshot.swift */; };
 		FBD490433241B703DEC0B46B /* SubtitleTranslator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13947E20489465F172C8B5B7 /* SubtitleTranslator.swift */; };
 		FC0F00688179660407FD70E1 /* CatalogPlaybackActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46C4D3FABE1C6E7A7B63BA62 /* CatalogPlaybackActions.swift */; };
@@ -1182,6 +1185,7 @@
 		781912838F2DF6F1DD3963CF /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		78809B44550E3B732CE2AC11 /* AetherLibavcodec.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = AetherLibavcodec.xcframework; path = Vendor/Aether/Frameworks/AetherLibavcodec.xcframework; sourceTree = "<group>"; };
 		78A0CA832D7024E3E3ECF93C /* MusicChannelsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicChannelsPage.swift; sourceTree = "<group>"; };
+		795D142E4E7B2B234129B8F9 /* LocalPro.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPro.swift; sourceTree = "<group>"; };
 		79ABEF8CC3883B021CEF3CEE /* LivePluginSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePluginSignIn.swift; sourceTree = "<group>"; };
 		7A5737402EC96F0FBF79243E /* DanmakuView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DanmakuView.swift; sourceTree = "<group>"; };
 		80C6028F85975A31B1BC1DDD /* MusicAppleViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicAppleViews.swift; sourceTree = "<group>"; };
@@ -1536,6 +1540,7 @@
 				901EDEF85B9BA1B92932FEC1 /* LivePluginsView.swift */,
 				675EA4CF000337C94DF5B1D3 /* LiveRoomsView.swift */,
 				7459A3EBEF2E7C346B508738 /* LiveView.swift */,
+				795D142E4E7B2B234129B8F9 /* LocalPro.swift */,
 				B33761B860B18DD0F3CE7FAC /* MangaDetailView.swift */,
 				96FABF08FF38C25E1775B286 /* MangaPageTranslation.swift */,
 				0894F8B5758D4C02A76BCD8E /* MangaQA.swift */,
@@ -2573,6 +2578,7 @@
 				A9198AFD0F283D907F485E7F /* LivePluginsView.swift in Sources */,
 				300BD932FDBD4DD407F37374 /* LiveRoomsView.swift in Sources */,
 				7FB9AB1705559DD6C22EEFAE /* LiveView.swift in Sources */,
+				0DB5B9BA1C56C7BCF0E305B6 /* LocalPro.swift in Sources */,
 				9D62BEAABE260EEE22496F44 /* MPVPlayback.swift in Sources */,
 				C0CD0C81ADAF028D18BE3B29 /* MPVSpikeView.swift in Sources */,
 				BA2A29F18602E8BF1C65CCDB /* MangaDetailView.swift in Sources */,
@@ -2865,6 +2871,7 @@
 				EC7C67386A7AD9F977E42224 /* LivePluginsView.swift in Sources */,
 				7283989DBA1B1F0E96A2C383 /* LiveRoomsView.swift in Sources */,
 				E64F015590BDBE0DFC8A216E /* LiveView.swift in Sources */,
+				B645C0A680E5D6A58384802C /* LocalPro.swift in Sources */,
 				18822589F98AE357666DE91C /* MPVPlayback.swift in Sources */,
 				62A376EB4BFA67B5CCE80862 /* MPVSpikeView.swift in Sources */,
 				83F1E26D09D8B358690DCADC /* MangaDetailView.swift in Sources */,
@@ -3120,6 +3127,7 @@
 				ADC01607279358ADDDA89A78 /* LivePluginsView.swift in Sources */,
 				03EDA66F1A059D8515CE0C80 /* LiveRoomsView.swift in Sources */,
 				F90D633F45956BEB583BB3C8 /* LiveView.swift in Sources */,
+				FB56D97DA5580CBE7C36A35E /* LocalPro.swift in Sources */,
 				169F78DD7FDAF5ACA6586AC1 /* MPVPlayback.swift in Sources */,
 				0B99A5E847CDFF4DCF338E4C /* MPVSpikeView.swift in Sources */,
 				F938FF6194BF4053F4F63501 /* MangaDetailView.swift in Sources */,

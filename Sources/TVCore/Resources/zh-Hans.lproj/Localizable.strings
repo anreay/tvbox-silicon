@@ -4648,3 +4648,4 @@
 "Licensed" = "已获授权";
 "Upcoming" = "即将连载";
 "This source lists no categories." = "这个源没有列出分类。";
+"Users are local to this device: no account and no sign-in. With a user added besides the main one, the app is in its Pro mode, and every Pro feature is unlocked in this build either way." = "用户只保存在本机：不需要账号，也不联网登录。除主用户外添加用户后即为 Pro 模式；本版所有 Pro 功能本就已全部开放。"

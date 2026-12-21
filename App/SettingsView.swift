@@ -4895,7 +4895,7 @@ struct ProfilesView: View {
 
     var body: some View {
         SettingsPage(title: L10n.text("Profiles"), symbol: "person.2", glassCards: true) {
-            SettingsGroup(footer: L10n.text("Each profile has its own subscriptions, favorites, Continue Watching, followed shows and search history. Only the main profile syncs with iCloud; downloads, accounts and settings are shared.") + "\n\n" + lockNote) {
+            SettingsGroup(footer: L10n.text("Each profile has its own subscriptions, favorites, Continue Watching, followed shows and search history. Only the main profile syncs with iCloud; downloads, accounts and settings are shared.") + "\n\n" + L10n.text("Users are local to this device: no account and no sign-in. With a user added besides the main one, the app is in its Pro mode, and every Pro feature is unlocked in this build either way.") + "\n\n" + lockNote) {
                 // Switching waits for the subscriptions to finish loading or refreshing; without a word
                 // here the rows just look enabled and do nothing (#5288).
                 if store.importing {
@@ -4989,13 +4989,17 @@ struct ProfilesView: View {
         return Button { Task { await lock.open(profile, in: store) } } label: {
             #if os(tvOS)
             TVSettingsRowLabel(title: profile.title) {
+                if open, LocalPro.isOn { ProChip() }
                 if locked { Image(systemName: "lock.fill").font(.system(size: 24)).foregroundStyle(.secondary) }
                 Image(systemName: "checkmark").font(.system(size: 26, weight: .semibold)).opacity(open ? 1 : 0)
             }
             #else
             LabeledContent {
-                if locked { Image(systemName: "lock.fill").imageScale(.small).foregroundStyle(.secondary).accessibilityLabel(L10n.text("Locked")) }
-                if open { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(systemAccent) }
+                HStack(spacing: 6) {
+                    if open, LocalPro.isOn { ProChip() }
+                    if locked { Image(systemName: "lock.fill").imageScale(.small).foregroundStyle(.secondary).accessibilityLabel(L10n.text("Locked")) }
+                    if open { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(systemAccent) }
+                }
             } label: {
                 FormLabel(symbol: profile.isMain ? "person.crop.circle.fill" : "person.crop.circle", tint: profile.isMain ? .blue : .teal, title: profile.title)
             }
