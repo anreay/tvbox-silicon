@@ -353,8 +353,7 @@ struct AppIconSettingsView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: AppIconTile.width), spacing: 12, alignment: .top)], spacing: 18) {
                     ForEach(choices) { choice in
                         Button { pick(choice) } label: {
-                            AppIconTile(image: Image(choice.art), title: choice.title, selected: icons.current == choice,
-                                        badge: nil)
+                            AppIconTile(image: Image(choice.art), title: choice.title, selected: icons.current == choice)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("appIcon.\(choice.rawValue)")
@@ -463,9 +462,6 @@ private struct AppIconTile: View {
     let image: Image
     let title: String
     let selected: Bool
-    /// The Pro mark on a Pro member's icon: a lock until the viewer is a member.
-    enum Badge { case pro, locked }
-    var badge: Badge?
     /// False for a picture that brings its own shape.
     var masked = true
 
@@ -490,19 +486,6 @@ private struct AppIconTile: View {
             .overlay {
                 RoundedRectangle(cornerRadius: Self.size * 0.225 + 4, style: .continuous)
                     .strokeBorder(selected ? systemAccent : .clear, lineWidth: 2.5)
-            }
-            .overlay(alignment: .topTrailing) {
-                if let badge {
-                    HStack(spacing: 2) {
-                        if badge == .locked { Image(systemName: "lock.fill").font(.system(size: 7, weight: .bold)) }
-                        Text(L10n.text("Pro")).font(.system(size: 9, weight: .bold))
-                    }
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 5).frame(height: 15)
-                    .background(Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.5), Color(red: 0.9, green: 0.66, blue: 0.24)],
-                                                              startPoint: .top, endPoint: .bottom)))
-                    .offset(x: 2, y: -2)
-                }
             }
             Text(title).font(.caption).foregroundStyle(selected ? .primary : .secondary).lineLimit(1).minimumScaleFactor(0.8)
             Image(systemName: selected ? "checkmark.circle.fill" : "circle")

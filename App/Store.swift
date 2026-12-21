@@ -2855,7 +2855,7 @@ extension Store {
 }
 #endif
 
-/// How this build reaches people. App Store and TestFlight builds are archived with
+/// How this build reaches people. App Store builds are archived with
 /// `SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) APPSTORE'`; direct downloads and sideloaded
 /// builds leave it out. `-qaAppStore 1` makes a debug build act as one.
 enum Distribution {
@@ -2868,18 +2868,6 @@ enum Distribution {
         return false
         #endif
     }
-
-    /// An App Store build installed from TestFlight, which leaves a sandbox receipt. A build promoted to the
-    /// App Store gets a production receipt, so it stops sending people to TestFlight. `-qaTestFlight 1` in debug builds.
-    static let isTestFlight: Bool = {
-        #if APPSTORE
-        return Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
-        #elseif DEBUG
-        return UserDefaults.standard.bool(forKey: "qaTestFlight")
-        #else
-        return false
-        #endif
-    }()
 }
 
 // MARK: Cloud Files
