@@ -2248,7 +2248,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "if [ \"$CONFIGURATION\" = Release ]; then \"$SRCROOT/Scripts/generate-script-vault.sh\" --check >/dev/null || { echo \"error: this Release build has no private-script key vault; run Scripts/generate-script-vault.sh before xcodebuild (see Docs/PRIVATE_SCRIPTS.md)\" >&2; exit 1; }; fi";
+			shellScript = "if [ \"$CONFIGURATION\" = Release ] && [ \"${ALLOW_NO_SCRIPT_VAULT:-0}\" != \"1\" ]; then \"$SRCROOT/Scripts/generate-script-vault.sh\" --check >/dev/null || { echo \"error: this Release build has no private-script key vault: run Scripts/generate-script-vault.sh (see Docs/PRIVATE_SCRIPTS.md), or set ALLOW_NO_SCRIPT_VAULT=1 for a build without .yxpy/.yxjs support\" >&2; exit 1; }; fi";
 		};
 		38AA9476BEF00D4E183306B5 /* Check the bundled Java host */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -2308,7 +2308,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "if [ \"$CONFIGURATION\" = Release ]; then \"$SRCROOT/Scripts/generate-script-vault.sh\" --check >/dev/null || { echo \"error: this Release build has no private-script key vault; run Scripts/generate-script-vault.sh before xcodebuild (see Docs/PRIVATE_SCRIPTS.md)\" >&2; exit 1; }; fi";
+			shellScript = "if [ \"$CONFIGURATION\" = Release ] && [ \"${ALLOW_NO_SCRIPT_VAULT:-0}\" != \"1\" ]; then \"$SRCROOT/Scripts/generate-script-vault.sh\" --check >/dev/null || { echo \"error: this Release build has no private-script key vault: run Scripts/generate-script-vault.sh (see Docs/PRIVATE_SCRIPTS.md), or set ALLOW_NO_SCRIPT_VAULT=1 for a build without .yxpy/.yxjs support\" >&2; exit 1; }; fi";
 		};
 		7E0F3B0D6BC3E391D1F6A374 /* Embed Dandanplay API configuration */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -2479,7 +2479,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "if [ \"$CONFIGURATION\" = Release ]; then \"$SRCROOT/Scripts/generate-script-vault.sh\" --check >/dev/null || { echo \"error: this Release build has no private-script key vault; run Scripts/generate-script-vault.sh before xcodebuild (see Docs/PRIVATE_SCRIPTS.md)\" >&2; exit 1; }; fi";
+			shellScript = "if [ \"$CONFIGURATION\" = Release ] && [ \"${ALLOW_NO_SCRIPT_VAULT:-0}\" != \"1\" ]; then \"$SRCROOT/Scripts/generate-script-vault.sh\" --check >/dev/null || { echo \"error: this Release build has no private-script key vault: run Scripts/generate-script-vault.sh (see Docs/PRIVATE_SCRIPTS.md), or set ALLOW_NO_SCRIPT_VAULT=1 for a build without .yxpy/.yxjs support\" >&2; exit 1; }; fi";
 		};
 /* End PBXShellScriptBuildPhase section */
 

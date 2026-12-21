@@ -171,7 +171,7 @@ targets:
       # Fail a release build that has no private-script key vault, so a release can never silently ship without the
       # key (Docs/PRIVATE_SCRIPTS.md). Debug builds are unaffected; run Scripts/generate-script-vault.sh first.
       - name: Require the private-script key vault (release builds)
-        script: 'if [ "$CONFIGURATION" = Release ]; then "$SRCROOT/Scripts/generate-script-vault.sh" --check >/dev/null || { echo "error: this Release build has no private-script key vault; run Scripts/generate-script-vault.sh before xcodebuild (see Docs/PRIVATE_SCRIPTS.md)" >&2; exit 1; }; fi'
+        script: 'if [ "$CONFIGURATION" = Release ] && [ "${ALLOW_NO_SCRIPT_VAULT:-0}" != "1" ]; then "$SRCROOT/Scripts/generate-script-vault.sh" --check >/dev/null || { echo "error: this Release build has no private-script key vault: run Scripts/generate-script-vault.sh (see Docs/PRIVATE_SCRIPTS.md), or set ALLOW_NO_SCRIPT_VAULT=1 for a build without .yxpy/.yxjs support" >&2; exit 1; }; fi'
         basedOnDependencyAnalysis: false
       - name: Check the bundled Java host
         script: '"$SRCROOT/Scripts/check-java-host.sh" "$SRCROOT/build/JavaHost/host.jar" && touch "$DERIVED_FILE_DIR/java-host-checked"'
@@ -287,7 +287,7 @@ targets:
       # Fail a release build that has no private-script key vault, so a release can never silently ship without the
       # key (Docs/PRIVATE_SCRIPTS.md). Debug builds are unaffected; run Scripts/generate-script-vault.sh first.
       - name: Require the private-script key vault (release builds)
-        script: 'if [ "$CONFIGURATION" = Release ]; then "$SRCROOT/Scripts/generate-script-vault.sh" --check >/dev/null || { echo "error: this Release build has no private-script key vault; run Scripts/generate-script-vault.sh before xcodebuild (see Docs/PRIVATE_SCRIPTS.md)" >&2; exit 1; }; fi'
+        script: 'if [ "$CONFIGURATION" = Release ] && [ "${ALLOW_NO_SCRIPT_VAULT:-0}" != "1" ]; then "$SRCROOT/Scripts/generate-script-vault.sh" --check >/dev/null || { echo "error: this Release build has no private-script key vault: run Scripts/generate-script-vault.sh (see Docs/PRIVATE_SCRIPTS.md), or set ALLOW_NO_SCRIPT_VAULT=1 for a build without .yxpy/.yxjs support" >&2; exit 1; }; fi'
         basedOnDependencyAnalysis: false
     platform: iOS
     sources:
@@ -477,7 +477,7 @@ targets:
       # Fail a release build that has no private-script key vault, so a release can never silently ship without the
       # key (Docs/PRIVATE_SCRIPTS.md). Debug builds are unaffected; run Scripts/generate-script-vault.sh first.
       - name: Require the private-script key vault (release builds)
-        script: 'if [ "$CONFIGURATION" = Release ]; then "$SRCROOT/Scripts/generate-script-vault.sh" --check >/dev/null || { echo "error: this Release build has no private-script key vault; run Scripts/generate-script-vault.sh before xcodebuild (see Docs/PRIVATE_SCRIPTS.md)" >&2; exit 1; }; fi'
+        script: 'if [ "$CONFIGURATION" = Release ] && [ "${ALLOW_NO_SCRIPT_VAULT:-0}" != "1" ]; then "$SRCROOT/Scripts/generate-script-vault.sh" --check >/dev/null || { echo "error: this Release build has no private-script key vault: run Scripts/generate-script-vault.sh (see Docs/PRIVATE_SCRIPTS.md), or set ALLOW_NO_SCRIPT_VAULT=1 for a build without .yxpy/.yxjs support" >&2; exit 1; }; fi'
         basedOnDependencyAnalysis: false
     platform: tvOS
     sources:
