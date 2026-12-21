@@ -395,8 +395,6 @@ struct WatchNowTVCover: View {
     var square = false
     /// Shown until the cover loads, and when there is none.
     var symbol = "film"
-    /// Who played it lately (the Music page's Popular on Yingxia rows), in the cover's corner as on Discover.
-    var faces: Audience.Summary? = nil
     private var width: CGFloat { landscape ? Self.landscapeWidth : Self.width }
     private var height: CGFloat { landscape ? Self.landscapeHeight : square ? Self.width : Self.height }
     var body: some View {
@@ -411,7 +409,6 @@ struct WatchNowTVCover: View {
                 }
                 // Animated: the stack turns through its people, so it lifts with the cover instead of being painted in.
                 .coverOverlay(alignment: .bottomLeading, animated: true) {
-                    if let faces { MusicListenerFaces(summary: faces, size: 34).padding(12) }
                 }
             VStack(spacing: 0) {
                 Text(title).font(.system(size: 26))

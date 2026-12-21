@@ -16,7 +16,7 @@ import UIKit
 // is AppIconArt-<name> in Config/AppIcons.xcassets. All of them come from Design/make-app-icons.swift.
 
 /// An icon the app ships with. Pocket (MediaPocketPurple) is the app's own, Black Gold the Yingxia Pro app's; the rest are
-/// alternates. Black Gold and Pink are for Pro members.
+/// alternates, and everyone can pick any of them.
 enum AppIconChoice: String, CaseIterable, Identifiable {
     // Keep in step with ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES (project.yml) and Design/make-app-icons.swift.
     case pocket = "MediaPocketPurple", grayPocket = "MediaPocketGray", layers = "MediaLayers", play = "PlayTriangle"
@@ -38,9 +38,6 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         #endif
         return .pocket
     }()
-
-    /// Only Pro members can pick it, unless it's the app's own.
-    var proOnly: Bool { (self == .blackGold || self == .pink) && self != .standard }
 
     /// The order the picker shows them in: the app's own first.
     static var ordered: [AppIconChoice] { [standard] + allCases.filter { $0 != standard } }
@@ -318,7 +315,6 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
 
 struct AppIconSettingsView: View {
     @State private var icons = AppIcons.shared
-    @State private var accounts = AccountStore.shared
     #if os(macOS)
     @State private var choosesPicture = false
     #endif
@@ -336,12 +332,12 @@ struct AppIconSettingsView: View {
             SettingsGroup(footer: icons.failure ?? note) {
                 ForEach(choices) { choice in
                     Button { pick(choice) } label: {
-                        TVSettingsRowLabel(title: choice.title, value: choice.proOnly ? L10n.text("Pro") : nil) {
+                        TVSettingsRowLabel(title: choice.title, value: nil) {
                             Image(choice.art).resizable().interpolation(.high).scaledToFill()
                                 .frame(width: 54, height: 54)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            Image(systemName: locked(choice) ? "lock.fill" : "checkmark").font(.system(size: 26, weight: .semibold))
-                                .opacity(icons.current == choice || locked(choice) ? 1 : 0)
+                            Image(systemName: "checkmark").font(.system(size: 26, weight: .semibold))
+                                .opacity(icons.current == choice ? 1 : 0)
                         }
                     }
                     .glassRow()
@@ -358,7 +354,7 @@ struct AppIconSettingsView: View {
                     ForEach(choices) { choice in
                         Button { pick(choice) } label: {
                             AppIconTile(image: Image(choice.art), title: choice.title, selected: icons.current == choice,
-                                        badge: choice.proOnly ? (locked(choice) ? .locked : .pro) : nil)
+                                        badge: nil)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("appIcon.\(choice.rawValue)")
@@ -418,18 +414,10 @@ struct AppIconSettingsView: View {
         #endif
     }
 
-    /// Every icon, the Pro ones only where Pro is offered (not in App Store builds), or when one is in use.
-    private var choices: [AppIconChoice] {
-        AppIconChoice.ordered.filter { !$0.proOnly || accounts.proAvailable || icons.current == $0 }
-    }
-
-    private func locked(_ choice: AppIconChoice) -> Bool { choice.proOnly && !accounts.isPro && icons.current != choice }
+    /// Every icon.
+    private var choices: [AppIconChoice] { AppIconChoice.ordered }
 
     private func pick(_ choice: AppIconChoice) {
-        if locked(choice) {
-            icons.failure = L10n.text("Black Gold and Pink are for Pro members.")
-            return
-        }
         Task { await icons.choose(choice) }
     }
 

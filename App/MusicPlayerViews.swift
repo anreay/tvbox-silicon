@@ -1070,7 +1070,7 @@ struct MusicSettingsView: View {
                 .glassRow()
             }
             // How Now Playing looks; also in the player's transport bar.
-            TVSettingsSection(footer: AccountStore.shared.isPro ? nil : MusicSkinAccess.shared.note) {
+            TVSettingsSection {
                 TVSettingsAction(title: L10n.text("Player Style"), value: MusicPlayerSkin.shown(skin).name) {
                     let choices = MusicPlayerSkin.offered
                     skin = choices[((choices.firstIndex(of: MusicPlayerSkin.shown(skin)) ?? 0) + 1) % choices.count]

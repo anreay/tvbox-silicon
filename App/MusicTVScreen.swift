@@ -272,7 +272,6 @@ private struct MusicTVContent: View {
         .transition(.opacity)
         .animation(.smooth(duration: 0.35), value: showing)
         .onChange(of: skin) { _, skin in MusicSkinAccess.shared.chose(skin) }
-        .modifier(MusicSkinRefusalToast())
     }
 
     private var standard: some View {

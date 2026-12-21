@@ -8,8 +8,6 @@ import TVCore
     #else
     @State private var store = Store()
     #endif
-    @State private var updates = Updates()
-    @State private var announcements = Announcements()
     /// The assistant (App/Agent), shown on Watch Now and Discover once turned on in Settings.
     @State private var assistant = AssistantController()
     #if os(iOS)
@@ -56,7 +54,7 @@ import TVCore
         // An id, so the Mac saves the window's frame under a name that stays the same from one launch to the next
         // ("main"): without one, the name held addresses that change at every launch (StaleWindowFrames).
         WindowGroup(id: "main") {
-            // Store, Updates and Announcements go in last, below: sheets attached here show outside RootView.
+            // Store and assistant go in last, below: sheets attached here show outside RootView.
             RootView()
                 // Opening another profile starts every page again, so none of the last profile's stays on screen (#1456).
                 .id(store.profile.id)
@@ -98,19 +96,6 @@ import TVCore
                     store.cloudSync?.start()
                     // A daily WebDAV backup that is due (#3057): checked here and on leaving the app, never on a timer.
                     BackupCenter.shared.backUpIfDue(store)
-                }
-                .task {
-                    #if DEBUG
-                    if QALaunch.section != nil, UserDefaults.standard.string(forKey: "qaReleaseFeed") == nil { return }
-                    #endif
-                    // Builds before 1.1 recorded no version, so earlier use shows as a saved subscription.
-                    await updates.launched(returning: UserDefaults.standard.string(forKey: "subscriptionAddress") != nil)
-                }
-                .task {
-                    #if DEBUG
-                    if QALaunch.section != nil, UserDefaults.standard.string(forKey: "qaMessageFeed") == nil { return }
-                    #endif
-                    await announcements.check()
                 }
                 #if os(tvOS) || os(macOS)
                 .task { BilibiliCastController.shared.start(store) }
@@ -196,18 +181,6 @@ import TVCore
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { SecretStores.refresh() }
                 }
-                // Songs played wait on the device and go to the music charts together (MusicListenReporter).
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .background { MusicListenReporter.shared.flush() } else if phase == .active { MusicListenReporter.shared.flushIfDue() }
-                }
-                // A day of use earns a point while signed in (Settings › Account).
-                .onChange(of: scenePhase, initial: true) { _, phase in
-                    if phase == .active { Task { await AccountStore.shared.markActiveDay() } }
-                }
-                // A Telegram sign-in the bot confirmed while the app was away is claimed on return (#5918).
-                .onChange(of: scenePhase, initial: true) { _, phase in
-                    if phase == .active { AccountStore.shared.resumeTelegram() }
-                }
                 // A followed series may have aired new episodes since the last look (#1186).
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active { Task { await FollowNotifications.checkNow(store: store) } }
@@ -252,7 +225,6 @@ import TVCore
                     if phase == .background { FollowNotifications.scheduleBackgroundTask() }
                     #endif
                     // Apple TV and Mac sessions run for days; look again when the app comes back.
-                    if phase == .active { Task { await updates.check(); await announcements.check() } }
                 }
                 #if os(tvOS)
                 .preferredColorScheme(.dark)
@@ -262,17 +234,11 @@ import TVCore
                 #endif
                 // Outside every modifier above, so the import and Douyin sheets get them too: on RootView alone, a
                 // yingxia://import link stopped the app ("No Observable object of type Store found", TestFlight 49-51).
-                .environment(store).environment(updates).environment(announcements).environment(assistant)
+                .environment(store).environment(assistant)
         }
         #if os(macOS)
         .defaultSize(width: 1240, height: 820)
         .commands {
-            CommandGroup(after: .appInfo) {
-                if Updates.channel != .none {
-                    Button(L10n.text("Check for Updates…")) { Task { await updates.check(manual: true) } }
-                        .disabled(updates.checking)
-                }
-            }
             // File › Open File… plays a video or song from this Mac (#2755).
             CommandGroup(after: .newItem) {
                 Button(L10n.text("Open File…")) {

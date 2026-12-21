@@ -42,19 +42,12 @@ import TVCore
     /// The language the lists are in: a change asks for every list again.
     private var language = TMDBMatch.language
 
-    /// What people watch on Yingxia lately, hottest first (the Popular on Yingxia shelf). Empty until it loads, and when
-    /// the server or TMDB doesn't answer: the shelf is just left out.
-    private(set) var popular: [TMDBCatalog.Item] = []
-    private var popularLoading = false
-    static let popularShown = 20
 
     private enum List {
         static func feed(_ feed: TMDBCatalog.Feed) -> String { "catalog.\(feed.rawValue)" }
         static let collections = "collections"
         static func calendar(_ kind: TMDBCalendar.Kind) -> String { kind == .tv ? "calendar.tv.all" : "calendar.anime" }
         static func douban(_ feed: DoubanCatalog.Feed) -> String { "douban.\(feed.rawValue)" }
-        static let popular = "popular"
-        static let commented = "commented"
     }
     private func key(_ list: String) -> String { AnswerCache.discoverKey(list, language: language) }
 
@@ -79,8 +72,6 @@ import TVCore
         if collections == nil { collections = kept.collections }
         for (kind, week) in kept.calendar where calendar[kind] == nil && week.current() { calendar[kind] = week }
         for (feed, items) in kept.douban where douban[feed] == nil { douban[feed] = items }
-        if popular.isEmpty { popular = kept.popular }
-        if commented.isEmpty { commented = kept.commented }
     }
 
     /// Everything kept for one language, as `restore` shows it.
@@ -89,8 +80,6 @@ import TVCore
         var collections: TMDBCatalog.Collections?
         var calendar: [TMDBCalendar.Kind: TMDBCalendar.Week] = [:]
         var douban: [DoubanCatalog.Feed: [DoubanCatalog.Item]] = [:]
-        var popular: [TMDBCatalog.Item] = []
-        var commented: [CommentedTitle] = []
 
         static func read(_ language: String, feeds: [TMDBCatalog.Feed]) -> Kept {
             let answers = AnswerCache.shared
@@ -100,56 +89,10 @@ import TVCore
             kept.collections = answers.kept(TMDBCatalog.Collections.self, for: key(List.collections))?.value
             for kind in TMDBCalendar.Kind.allCases { kept.calendar[kind] = answers.kept(TMDBCalendar.Week.self, for: key(List.calendar(kind)))?.value }
             for feed in DoubanCatalog.Feed.allCases { kept.douban[feed] = answers.kept([DoubanCatalog.Item].self, for: key(List.douban(feed)))?.value }
-            kept.popular = answers.kept([TMDBCatalog.Item].self, for: key(List.popular))?.value ?? []
-            kept.commented = answers.kept([CommentedTitle].self, for: key(List.commented))?.value ?? []
             return kept
         }
     }
 
-    func loadPopular(force: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor) async {
-        guard !popularLoading else { return }
-        popularLoading = true
-        defer { popularLoading = false }
-        await restore()
-        let outcome = await answers.refresh(key(List.popular), freshFor: popular.isEmpty ? 0 : freshFor, force: force) {
-            // Past the device's HTTP cache every time: the accounts site's edge stretches these answers' max-age to
-            // 4 hours on a cache hit, and the list kept here already covers the time in between.
-            let list = try await Audience.popular(reload: true)
-            return await DiscoverTitles.items(list.works.compactMap { $0.title }.prefix(Self.popularShown)).compactMap { $0 }
-        }
-        if case .fetched(let found) = outcome, !Task.isCancelled { popular = found }
-    }
-
-    /// The titles people write about most on Yingxia lately, with their newest notes (the Most Commented on Yingxia shelf).
-    /// Empty until it loads, and when the server or TMDB doesn't answer: the shelf is just left out.
-    private(set) var commented: [CommentedTitle] = []
-    private var commentedLoading = false
-
-    func loadCommented(force: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor) async {
-        guard !commentedLoading else { return }
-        commentedLoading = true
-        defer { commentedLoading = false }
-        await restore()
-        let outcome = await answers.refresh(key(List.commented), freshFor: commented.isEmpty ? 0 : freshFor, force: force) {
-            // Past the device's HTTP cache, as Popular's (above).
-            let list = try await Audience.commented(reload: true)
-            let entries = list.works.filter { $0.title != nil && !$0.notes.isEmpty }
-            let found = await DiscoverTitles.items(entries.compactMap { $0.title })
-            return zip(entries, found).compactMap { entry, item in item.map { CommentedTitle(item: $0, entry: entry) } }
-        }
-        if case .fetched(let found) = outcome, !Task.isCancelled { commented = found }
-    }
-
-    /// A note was reported or deleted: it leaves its card at once (and the card, with its last note). The kept copy loses
-    /// it too, and is asked for again on the next visit.
-    func dropNote(_ id: String) {
-        commented = commented.compactMap { title in
-            var title = title
-            title.entry.notes.removeAll { $0.id == id }
-            return title.entry.notes.isEmpty ? nil : title
-        }
-        answers.store(commented, for: key(List.commented), fetched: .distantPast)
-    }
 
 
     /// Shows what is kept, then asks for each list not asked for within `freshFor` (all of them when `refresh`). A list
@@ -159,7 +102,7 @@ import TVCore
         if language != TMDBMatch.language {
             // The app's language changed: the lists on show are in the old one.
             language = TMDBMatch.language
-            pages = [:]; collections = nil; calendar = [:]; douban = [:]; popular = []; commented = []
+            pages = [:]; collections = nil; calendar = [:]; douban = [:]
             featuredAnswered = false; restored = false; restoring = nil
         }
         loading = true
@@ -271,7 +214,6 @@ struct DiscoverView: View {
     @State private var pastHero = false
     #if !os(tvOS)
     /// Who watched the hero's title, for the toolbar's faces.
-    @State private var heroAudience: Audience.Summary?
     /// A refresh from the toolbar is under way (#6393): the button stays out of reach until it lands.
     @State private var refreshingCovers = false
     #endif
@@ -459,18 +401,6 @@ struct DiscoverView: View {
         }
         #else
         .toolbar {
-            // Who watched the title on the cover, at the top left while the cover shows; opens its Audience page.
-            // A toolbar item, not drawn on the cover: the cover runs under the bars, where the system blurs it.
-            if audienceLineupsVisible, visible(.hero), !pastHero, let item = heroItem, let summary = heroAudience, !summary.people.isEmpty {
-                ToolbarItem(placement: Self.audiencePlacement) {
-                    RouteLink { AudienceView(item: item) } label: {
-                        AudienceStack(summary: summary, size: 26, ring: .white.opacity(0.9))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(AudienceRow.caption(summary))
-                    .accessibilityIdentifier("discover.hero.audience")
-                }
-            }
             // Also at the foot of the page; up here it is found without scrolling to the end (#3663).
             ToolbarItem(placement: .primaryAction) {
                 Button { editing = true } label: { Image(systemName: "slider.horizontal.3") }
@@ -493,12 +423,6 @@ struct DiscoverView: View {
         }
         #endif
         .modifier(DiscoverSearchPresentation(isPresented: $searchShown))
-        #if !os(tvOS)
-        // A toolbar doesn't observe the line-up itself: this hands it over, and the page's state redraws the toolbar.
-        .background {
-            if audienceLineupsVisible, let key = heroItem?.key { AudienceReader(work: key) { heroAudience = $0 }.id(key) }
-        }
-        #endif
         #if os(tvOS)
         .ignoresSafeArea()
         #else
@@ -523,8 +447,6 @@ struct DiscoverView: View {
                 if doubanShown { await model.loadDouban(freshFor: DiscoverModel.foregroundFreshFor) }
             }
         }
-        .task(id: store.visibleHistory.isEmpty) { if !store.visibleHistory.isEmpty, visible(.popular) { await model.loadPopular() } }
-        .task(id: store.visibleHistory.isEmpty) { if !store.visibleHistory.isEmpty, visible(.commented) { await model.loadCommented() } }
         .task(id: doubanShown) { if doubanShown { await model.loadDouban() } }
         #if DEBUG
         // `-qaPage douban-list:<movie_hot_gaia|tv_hot|show_hot>` opens that list's See All once it has loaded.
@@ -557,9 +479,7 @@ struct DiscoverView: View {
     }
 
     #if os(iOS)
-    private static var audiencePlacement: ToolbarItemPlacement { .topBarLeading }
     #else
-    private static var audiencePlacement: ToolbarItemPlacement { .navigation }
     #endif
 
     #if !os(tvOS)
@@ -607,8 +527,6 @@ struct DiscoverView: View {
         case .douban: doubanShelves
         case .following: following
         case .favorites: favorites
-        case .popular: popularShelf
-        case .commented: commentedShelf
         case .airingAnime: airing(.anime)
         case .airingSeries: airing(.tv)
         case .nowPlaying: shelf(.nowPlaying)
@@ -728,57 +646,7 @@ struct DiscoverView: View {
         }
     }
 
-    /// What people watch on Yingxia, hottest first (yingxia-accounts GET /v1/popular), for someone who has watched
-    /// something here: the shelf recommends from what the others play. Left out without a watch history.
-    @ViewBuilder private var popularShelf: some View {
-        let items = model.popular
-        if !items.isEmpty, !store.visibleHistory.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                sectionHeading(DiscoverSection.popular.title)
-                #if os(tvOS)
-                DiscoverTVNativeShelf(items: items, identifier: "popular", landscape: false) { item in
-                    if let item { openRoute?(Route { AnyView(DiscoverDetailView(item: item)) }) }
-                }.frame(height: 330 + DiscoverLayout.captionHeight + 48)
-                #else
-                DiscoverRail(arrowCenter: DiscoverLayout.posterMiddle) {
-                    LazyHStack(alignment: .top, spacing: DiscoverLayout.spacing) {
-                        ForEach(items, id: \.key) { item in
-                            RouteLink { DiscoverDetailView(item: item) } label: {
-                                DiscoverTile(item: item, landscape: false).frame(width: DiscoverLayout.posterWidth)
-                            }
-                            .tmdbCardButton()
-                            .accessibilityIdentifier("discover.title.popular.\(item.key)")
-                        }
-                    }.padding(.horizontal, DiscoverLayout.gutter)
-                }
-                #endif
-            }
-        }
-    }
 
-    /// The titles people write about most on Yingxia lately, each card with one of its newest notes and who wrote it
-    /// (yingxia-accounts GET /v1/commented, App/DiscoverCommented.swift). Like Popular on Yingxia, only for someone
-    /// with a watch history; left out while nobody has written anything.
-    @ViewBuilder private var commentedShelf: some View {
-        let titles = model.commented
-        if !titles.isEmpty, !store.visibleHistory.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                sectionHeading(DiscoverSection.commented.title)
-                #if os(tvOS)
-                DiscoverTVRow {
-                    ForEach(titles) { title in DiscoverCommentCard(title: title, onRemove: model.dropNote) }
-                }
-                #else
-                DiscoverRail(arrowCenter: DiscoverCommentCard.height / 2) {
-                    LazyHStack(alignment: .top, spacing: DiscoverLayout.spacing) {
-                        ForEach(titles) { title in DiscoverCommentCard(title: title, onRemove: model.dropNote) }
-                    }.padding(.horizontal, DiscoverLayout.gutter)
-                }
-                #endif
-            }
-            .padding(.bottom, 8)
-        }
-    }
 
     /// Today's anime or series from the one before the next to air, as a shelf; its heading opens the week.
     @ViewBuilder private func airing(_ kind: TMDBCalendar.Kind) -> some View {
@@ -1007,7 +875,7 @@ struct DiscoverView: View {
                         // The native row, as the TMDB shelves: Left from the first title brings out See All.
                         sectionHeading(feed.title)
                         DiscoverTVNativeShelf(entries: items.map { .init(key: $0.id, title: $0.title, detail: $0.year.map(String.init) ?? "",
-                                                                             image: $0.cover, ratings: $0.ratingValues, faces: .douban($0)) },
+                                                                             image: $0.cover, ratings: $0.ratingValues) },
                                               identifier: "douban.\(feed.rawValue)") { index in
                             if let index {
                                 let item = items[index]
@@ -1680,8 +1548,6 @@ struct DiscoverTile: View {
                 .overlay { PosterImage(url: landscape ? item.backdrop ?? item.poster : item.poster) }
                 .posterClip(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
-                // The latest three people who watched it (App/AudienceViews.swift).
-                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: item.key, size: landscape ? 18 : 20).padding(6) }
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.displayName).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
                 // The year, then the scores' badges, on the one line every row's cards share (#467): "2026 · [TMDB] 7.2". A
@@ -1813,7 +1679,6 @@ private struct DiscoverTVCollection: View {
     private func tile(_ item: TMDBCatalog.Item) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             PosterImage(url: item.backdrop ?? item.poster).frame(width: 263, height: 148)
-                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: item.key, size: 26).padding(8) }
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.displayName).font(.system(size: 29))
                 HStack(spacing: 6) {
@@ -1891,7 +1756,6 @@ struct DiscoverTVGrid<Chips: View, Footer: View>: View {
         let caption = item.date ?? item.year.map(String.init) ?? " "
         return VStack(spacing: 5) {
             PosterImage(url: item.poster).frame(width: 224, height: 336)
-                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: item.key, size: 34).padding(10) }
             VStack(spacing: 0) {
                 Text(item.displayName).font(.system(size: 29))
                 Text(caption).font(.system(size: 23, weight: .medium)).foregroundStyle(.white.opacity(0.5))
@@ -2216,7 +2080,7 @@ private extension TMDBCatalog.Feed {
 #endif
 
 enum DiscoverSection: String, CaseIterable, Identifiable {
-    case hero, following, favorites, popular, commented, airingAnime, airingSeries, douban, nowPlaying, onTheAir, trending, collections, animation, people, networks, genres, rankings, companies
+    case hero, following, favorites, airingAnime, airingSeries, douban, nowPlaying, onTheAir, trending, collections, animation, people, networks, genres, rankings, companies
     var id: String { rawValue }
     /// The shelves in the saved order (comma-separated), Featured Titles first: it is the top of the page (#3663).
     static func ordered(_ saved: String) -> [DiscoverSection] {
@@ -2228,8 +2092,6 @@ enum DiscoverSection: String, CaseIterable, Identifiable {
         case .hero: L10n.text("Featured Titles")
         case .following: L10n.text("Following Calendar")
         case .favorites: L10n.text("Favorite Movies")
-        case .popular: L10n.text("Popular on Yingxia")
-        case .commented: L10n.text("Most Commented on Yingxia")
         case .airingAnime: TMDBCalendar.Kind.anime.shelfTitle
         case .airingSeries: TMDBCalendar.Kind.tv.shelfTitle
         case .douban: L10n.text("Douban Hot Lists")
@@ -2410,7 +2272,6 @@ private struct DoubanTile: View {
         #if os(tvOS)
         VStack(spacing: 5) {
             PosterImage(url: item.cover).frame(width: DiscoverLayout.posterWidth, height: DiscoverLayout.posterWidth * 1.5)
-                .overlay(alignment: .bottomLeading) { DoubanAudienceBadge(item: item, size: 34).padding(10) }
             VStack(spacing: 0) {
                 Text(ContentText.display(item.title)).font(.system(size: DiscoverLayout.caption))
                 DoubanCaption(item: item, factsColor: .white.opacity(0.5))
@@ -2422,7 +2283,6 @@ private struct DoubanTile: View {
                 .overlay { PosterImage(url: item.cover) }
                 .posterClip(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
-                .overlay(alignment: .bottomLeading) { DoubanAudienceBadge(item: item, size: 20).padding(6) }
             VStack(alignment: .leading, spacing: 1) {
                 Text(ContentText.display(item.title)).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
                 Group {
@@ -2436,27 +2296,6 @@ private struct DoubanTile: View {
     }
 }
 
-/// A Douban cover's line-up, as TMDB covers have (`AudienceCoverBadge`), once the TMDB Worker gives its TMDB title.
-struct DoubanAudienceBadge: View {
-    let item: DoubanCatalog.Item
-    let size: CGFloat
-    @State private var entry: DoubanMatchStore.Entry
-
-    init(item: DoubanCatalog.Item, size: CGFloat) {
-        self.item = item
-        self.size = size
-        _entry = State(initialValue: DoubanMatchStore.shared.entry(item.id))
-    }
-
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            if audienceLineupsVisible, let work = entry.match?.key { AudienceCoverBadge(work: work, size: size) }
-        }
-        .onAppear { if audienceLineupsVisible { DoubanMatchStore.shared.want(item) } }
-        .onChange(of: audienceLineupsVisible) { _, visible in if visible { DoubanMatchStore.shared.want(item) } }
-        .allowsHitTesting(false)
-    }
-}
 
 /// A whole Douban list, as Discover's See All pages: Douban's lists run to a few hundred titles, 30 at a time.
 private struct DoubanListView: View {
@@ -2558,12 +2397,6 @@ private struct DoubanTitleView: View {
         }
         .task(id: item.id) {
             guard !looked else { return }
-            // The row already asked the TMDB Worker (DoubanMatchStore): its title opens at once.
-            if let known = DoubanMatchStore.shared.entry(item.id).match {
-                match = known.catalogItem
-                looked = true
-                return
-            }
             let results = (try? await TMDBMatch.search(DoubanCatalog.searchTitle(item))) ?? []
             guard !Task.isCancelled else { return }
             match = DoubanCatalog.match(item, in: results)?.catalogItem

@@ -32,8 +32,8 @@ struct PhoneTabs: Equatable {
     static func slots(horizontal: UserInterfaceSizeClass?, vertical: UserInterfaceSizeClass?) -> Int {
         horizontal == .regular && vertical == .regular ? wideBarSlots : barSlots
     }
-    static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .novels, .sites, .files, .history, .favorites, .downloads, .incognito, .messages, .settings])
-    /// The iPad sidebar's order until the viewer arranges it. Messages is left out: only the phone lists it.
+    static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .novels, .sites, .files, .history, .favorites, .downloads, .incognito, .settings])
+    /// The iPad sidebar's order until the viewer arranges it.
     /// RSS (#6035) is not among them: it lives on the Sources page.
     static let sidebarStandard: [AppSection] = [.home, .discover, .live, .music, .manga, .novels, .search, .sites, .files, .history, .favorites, .downloads, .incognito, .settings]
     var bar: [AppSection]
@@ -52,7 +52,7 @@ struct PhoneTabs: Equatable {
     /// The sections of the iPad's sidebar (iOS 18 and later, full width), in the tab bar editor's order (#427).
     static func sidebar(stored: String, hiding hidden: [AppSection] = []) -> [AppSection] {
         let order = stored.isEmpty ? sidebarStandard : { let tabs = PhoneTabs(stored: stored); return tabs.bar + tabs.more }()
-        return order.filter { $0 != .messages && !hidden.contains($0) }
+        return order.filter { !hidden.contains($0) }
     }
 
     /// `order` with the sections in `shown` put in that order, in the places they had. Sections `shown` leaves out (hidden
@@ -119,7 +119,6 @@ extension AppSection {
         case .history: Brand.amber
         case .favorites: Brand.rose
         case .downloads: Brand.teal
-        case .messages: Color(red: 1.0, green: 0.60, blue: 0.20)
         case .files: Color(red: 0.25, green: 0.62, blue: 0.98)
         case .settings, .more: Color(white: 0.56)
         case .incognito: Color(red: 0.42, green: 0.40, blue: 0.62)
@@ -143,7 +142,6 @@ extension AppSection {
         case .history: "k-history-amber"
         case .favorites: "k-heart-rose"
         case .downloads: "k-download-teal"
-        case .messages: "k-megaphone-orange"
         case .files: "k-folder-blue"
         case .settings, .more: "k-settings-gray"
         case .incognito: "k-eye-off-violet"
@@ -199,8 +197,6 @@ enum MoreLayout: String, CaseIterable, Identifiable {
 
 struct MoreView: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
-    @Environment(Announcements.self) private var announcements
     @AppStorage(PhoneTabs.storageKey) private var storedTabs = ""
     /// Tiles or one list of rows (#2849); remembered.
     @AppStorage(Self.layoutKey) private var layout = MoreLayout.tiles
@@ -322,17 +318,10 @@ struct MoreView: View {
         @AppStorage(IconStyle.key) private var iconStyle = IconStyle.kubai
     }
 
-    private func badge(_ section: AppSection) -> Bool {
-        switch section {
-        case .settings: !updates.available.isEmpty
-        case .messages: !announcements.unread.isEmpty
-        default: false
-        }
-    }
+    private func badge(_ section: AppSection) -> Bool { false }
 
     private func count(_ section: AppSection) -> Int? {
         switch section {
-        case .messages: announcements.all.count
         case .sites: store.subscription.map { store.orderedSites($0).count }
         case .history: store.visibleHistory.count
         // The starred Discover movies count too while they show on the Favorites page (#6854).

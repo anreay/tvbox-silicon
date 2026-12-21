@@ -226,7 +226,6 @@ struct MusicView: View {
         .onChange(of: search.kind) { picker.end() }
         .musicPlayerInset()
         // What a lock in the Player Style menu means, once a locked style is picked there (#5373).
-        .modifier(MusicSkinRefusalToast(picks: true))
         #if !os(tvOS)
         // A floating Back to Top button on the search results once scrolled down, as a source's video list has
         // (#3156, #6937): a long song list is then one tap from the search field again. Not on tvOS, where a button
@@ -555,8 +554,6 @@ private struct MusicHome: View {
         // stack of rows. Podcasts and Music Videos sit inside, beside the playlists.
         MusicLibraryGroup(items: MusicLibraryItem.current(store), startsOpen: playlists == 0)
         #endif
-        // What the most people on Yingxia played this week (#7893), whatever source the shelves below come from.
-        MusicHotShelves()
         #if !os(tvOS)
         // The newest MVs a music source lists (#7952), with the shelves; Music Videos itself is in My Library.
         MusicVideoShelf().padding(.bottom, MusicBrowseMetrics.sectionSpacing)

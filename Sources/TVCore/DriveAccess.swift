@@ -67,8 +67,8 @@ public struct DriveKey: Sendable {
 }
 
 /// The signed-in Yingxia account as a source may see it, under the `yingxia_*` keys, once the viewer allows the
-/// subscription (`DriveKind.yingxia`). The app's AccountStore keeps `current` up to date; nil while signed out, when
-/// the keys read '' and nothing is asked. Values are what the app knows, so a source can't treat them as proof.
+/// subscription (`DriveKind.yingxia`). This build signs no one in, so `current` stays nil and the keys read ''. Values
+/// are what the app knows, so a source can't treat them as proof.
 public struct YingxiaMember: Sendable, Equatable {
     public enum Tier: String, Sendable {
         case pro, core, normal

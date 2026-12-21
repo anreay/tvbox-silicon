@@ -8,8 +8,6 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     /// `rss` is no longer a section of its own: RSS lives on the Sources page (Sources › RSS). The case stays so saved tab
     /// orders, launch pages, the assistant's "rss" page and QA's `-qaSection rss` still read; each leads to Sources › RSS.
     case home = "Watch Now", discover = "Discover", live = "Live TV", music = "Music", manga = "Manga", novels = "Novels", rss = "RSS", search = "Global Search", sites = "Sources", files = "Cloud Files", favorites = "Favorites", history = "Playback History", downloads = "Downloads", settings = "Settings", more = "More"
-    /// Messages from the website (App/Announcements.swift); only the phone lists it, in More.
-    case messages = "Messages"
     /// Apple TV's sidebar item for the song playing, first while one is loaded; it opens the player.
     case nowPlaying = "Now Playing"
     /// Incognito mode (#3021): listed with the sections, as the owner asked, but a switch rather than a page. Choosing
@@ -20,8 +18,6 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     static let launchChoices: [AppSection] = [.home, .discover, .live, .music, .manga, .novels, .sites, .files, .favorites, .downloads]
     /// The raw values are also saved settings and QA arguments, so the offline cache keeps its old one.
     var title: String { self == .downloads ? L10n.text("Offline Cache") : L10n.text(rawValue) }
-    /// Where Software Update lives: Settings, or More when Settings is folded into it.
-    var showsUpdateBadge: Bool { self == .settings || self == .more }
     var icon: String {
         switch self {
         case .home: "play.rectangle.fill"
@@ -38,7 +34,6 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .downloads: "arrow.down.circle.fill"
         case .history: "clock.arrow.circlepath"
         case .settings: "slider.horizontal.3"
-        case .messages: "megaphone.fill"
         case .more: "ellipsis"
         case .nowPlaying: "waveform"
         case .incognito: "eye.slash.fill"
@@ -59,8 +54,6 @@ enum TVBack {
 
 struct RootView: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
-    @Environment(Announcements.self) private var announcements
     @Environment(\.horizontalSizeClass) private var sizeClass
     #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -154,7 +147,7 @@ struct RootView: View {
     #endif
     /// A message from the website waits while a video plays or another alert or sheet is up.
     private var messageWaits: Bool {
-        var busy = store.playing != nil || store.error != nil || updates.sheet != nil || updates.message != nil || PluginSignIn.shared.prompt != nil
+        var busy = store.playing != nil || store.error != nil || PluginSignIn.shared.prompt != nil
             || DriveAccessPrompt.shared.request != nil
         #if os(tvOS)
         busy = busy || store.music.presentsPlayer
@@ -194,8 +187,8 @@ struct RootView: View {
                 // Each section keeps its own stack: archive the one on screen and restore the new one.
                 sectionPaths.path(for: oldSection).path = detailPath
                 detailPath = sectionPaths.path(for: newSection).path
-                // Editing ends first. Send Feedback puts the cursor in its message, and on macOS 15 its page stayed over the
-                // section picked in the sidebar, which showed only after Back (#3692; macOS 26 pops it either way).
+                // Editing ends first, so a page's text field gives up the cursor before the sidebar swaps the section
+                // (on macOS 15 a page left mid-edit could stay over the new section until Back, #3692).
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
             .onChange(of: store.hidesSidebar) { _, hide in
@@ -245,8 +238,6 @@ struct RootView: View {
         // What another device sent, while it opens.
         .overlay { PlayOnIncoming().animation(.spring(duration: 0.4), value: PlayOnController.shared.incoming?.title) }
         #endif
-        .updatePresentation(updates, playing: store.playing != nil)
-        .announcementPresentation(announcements, blocked: messageWaits)
         .alert(L10n.text("Unable to Complete"), isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button(L10n.text("OK"), role: .cancel) { store.error = nil }
         } message: { Text(store.error ?? "") }
@@ -595,7 +586,7 @@ struct RootView: View {
     // tvOS tab bars have no badges; there the launch sheet and Settings carry the news.
     private func tabBadge(_ item: AppSection) -> Text? {
         if item == .incognito { return Incognito.shared.isOn ? Text(L10n.text("On")) : nil }
-        return showsUpdateBadge(item) && !updates.available.isEmpty ? Text(L10n.text("New")) : nil
+        return nil
     }
 
     /// iPad, full width: the sections the top bar shows until the viewer changes it, the first of the sidebar's order
@@ -625,10 +616,6 @@ struct RootView: View {
                        })
     }
 
-    /// Software Update lives in Settings, so More carries the badge only while Settings is inside it.
-    private func showsUpdateBadge(_ item: AppSection) -> Bool {
-        item == .more ? phoneTabs && inMore.contains(.settings) : item.showsUpdateBadge
-    }
     #endif
     #endif
 
@@ -688,7 +675,6 @@ struct SectionPage: View {
         case .downloads: DownloadsView()
         case .history: PlaybackHistoryView()
         case .settings: SettingsView()
-        case .messages: MessagesView()
         // Not pages: their tabs and rows act in place (Incognito switches, Now Playing opens the player).
         case .nowPlaying, .more, .incognito: EmptyView()
         }
@@ -832,7 +818,6 @@ private struct PlayerPresentation: ViewModifier {
 /// Content-first sidebar: grouped rows, neutral selection, and ⌘1–⌘8 to switch sections.
 private struct MacSidebar: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
     /// The section on screen was chosen again: setting the same section changes nothing, so the pushed pages stayed.
     let reselect: () -> Void
     private var groups: [(title: String, items: [AppSection])] {
@@ -863,7 +848,7 @@ private struct MacSidebar: View {
                             SidebarRow(section: item, selected: !toggles && store.section == item,
                                        switchedOn: toggles ? Incognito.shared.isOn : nil,
                                        decor: decor.map { $0[(ordered.firstIndex(of: item) ?? 0) % $0.count] },
-                                       badge: item.showsUpdateBadge && !updates.available.isEmpty,
+                                       badge: false,
                                        shortcut: (ordered.firstIndex(of: item).map { $0 + 1 }).flatMap { $0 < 10 ? Character(String($0)) : nil }) {
                                 if toggles { Incognito.shared.toggle() }
                                 else if store.section == item { reselect() }
@@ -955,7 +940,7 @@ extension AppSection {
         case .history: "history"
         case .settings: "sliders"
         case .incognito: "eye-off"
-        case .messages, .more, .nowPlaying: nil
+        case .more, .nowPlaying: nil
         }
     }
 }

@@ -31,7 +31,6 @@ struct DiscoverDetailView: View {
     @State private var trailerShown = false
     @State private var searchShown = false
     /// Recommend this title with a note (signed in; not on Apple TV).
-    @State private var recommendShown = false
     @State private var still: DiscoverStill?
     @State private var episode: DiscoverEpisode?
     /// The latest season's air dates while it airs (#1186).
@@ -208,15 +207,8 @@ struct DiscoverDetailView: View {
             try? await Task.sleep(for: .seconds(delay))
             if !Task.isCancelled { DiscoverFollowing.toggle(followItem, in: store) }
         }
-        .task(id: details?.id) {
-            // QA: -qaRecommend 1 opens Recommend once the details load.
-            if details != nil, UserDefaults.standard.bool(forKey: "qaRecommend") { recommendShown = true }
-        }
         #endif
         .modifier(DiscoverAirCalendarPresentation(isPresented: $airCalendarShown, schedule: airing, show: followItem))
-        #if !os(tvOS)
-        .sheet(isPresented: $recommendShown, onDismiss: reloadNotes) { RecommendSheet(item: followItem) }
-        #endif
         .modifier(DiscoverToastHost(active: !airCalendarShown))
         .sheet(isPresented: $overviewShown) {
             NavigationStack {
@@ -274,8 +266,6 @@ struct DiscoverDetailView: View {
             if let trailer = details?.trailer { DiscoverTVTrailerScreen(trailer: trailer) }
         }
         .fullScreenCover(isPresented: $tvOverviewShown) { tvOverviewScreen }
-        // Full screen, as the TV's other covers: a sheet on a pushed page hangs tvOS 27.
-        .fullScreenCover(isPresented: $recommendShown, onDismiss: reloadNotes) { RecommendSheet(item: followItem) }
         #elseif os(iOS)
         // The movie player, full screen: SwiftUI's VideoPlayer in a sheet had no full screen, Fill or speed (#300).
         .fullScreenCover(isPresented: $trailerShown) {
@@ -313,7 +303,6 @@ struct DiscoverDetailView: View {
                             if !details.genres.isEmpty { genreRail(details) }
                             if let images = details.stills, !images.isEmpty { stillRail(images) }
                             if details.trailer != nil { trailerCard }
-                            if !model.notes.notes.isEmpty { TitleNotesSection(item: followItem, model: model.notes) }
                             facts(details)
                             if let recommendations = details.recommendations, !recommendations.isEmpty { related(recommendations) }
                             Link(destination: details.link) { Label(L10n.text("View on TMDB"), systemImage: "arrow.up.right.square") }
@@ -343,30 +332,12 @@ struct DiscoverDetailView: View {
                     .accessibilityLabel(L10n.text("Search Catalog"))
                     .accessibilityIdentifier("discover.detail.search")
                 #if !os(tvOS)
-                // One Share button: signed in, its menu has Recommend (a note, a link and a picture) and the TMDB link.
                 let link = details?.link ?? URL(string: "https://www.themoviedb.org/\(item.mediaType.rawValue)/\(item.id)")!
-                if AccountStore.shared.signedIn {
-                    Menu {
-                        Button { recommendShown = true } label: { Label(L10n.text("Recommend"), menuIcon: "quote.bubble") }
-                            .accessibilityIdentifier("discover.detail.recommend")
-                        ShareLink(item: link) { Label(L10n.text("Share Link"), menuIcon: "link") }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .accessibilityLabel(L10n.text("Share"))
-                    .accessibilityIdentifier("discover.detail.share")
-                } else {
-                    ShareLink(item: link) { Image(systemName: "square.and.arrow.up") }.accessibilityLabel(L10n.text("Share"))
-                }
+                ShareLink(item: link) { Image(systemName: "square.and.arrow.up") }.accessibilityLabel(L10n.text("Share"))
                 #endif
             }
         }
         #endif
-    }
-
-    /// After Recommend closes, the notes row asks again, so a note just written, changed or removed shows there.
-    private func reloadNotes() {
-        Task { await model.notes.load(followItem.key, reload: true) }
     }
 
     private func identity(width: CGFloat) -> some View {
@@ -399,14 +370,6 @@ struct DiscoverDetailView: View {
                     }.buttonStyle(.plain).accessibilityLabel(L10n.text("Trailer"))
                         .accessibilityIdentifier("discover.detail.playTrailer")
                 }
-                // Write a note about it: the Recommend page, one tap from the title (the Share menu has it too).
-                if AccountStore.shared.signedIn {
-                    Button { recommendShown = true } label: {
-                        Image(systemName: "quote.bubble").font(.system(size: 20, weight: .semibold)).frame(width: 54, height: 54)
-                            .glassSurface(.regular, in: Circle())
-                    }.buttonStyle(.plain).help(L10n.text("Recommend")).accessibilityLabel(L10n.text("Recommend"))
-                        .accessibilityIdentifier("discover.detail.recommendButton")
-                }
                 if item.mediaType == .tv { DiscoverFollowButton(item: followItem) }
                 else if item.mediaType == .movie { DiscoverFavoriteButton(item: followItem) }
             }
@@ -416,8 +379,6 @@ struct DiscoverDetailView: View {
                     .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("discover.detail.overview")
             ratings(size: 15)
-            // Who watched it: the latest faces, opening the Audience page.
-            AudienceRow(item: followItem)
             if model.loading, details == nil { ProgressView().padding(10) }
         }
         .padding(.horizontal, 20).padding(.bottom, 0)
@@ -915,13 +876,8 @@ private struct DiscoverLoadAttempt<Key: Hashable>: Hashable {
     var loading = true
     var failed = false
     var scrollY: CGFloat = 0
-    /// The notes people wrote on the title (App/DiscoverTitleNotes.swift), asked for alongside its details.
-    let notes = TitleNotesModel()
-    @ObservationIgnored private var notesLoad: Task<Void, Never>?
     func load(_ item: TMDBCatalog.Item) async {
         details = nil; paint = nil
-        notesLoad?.cancel()
-        notesLoad = Task { [notes] in await notes.load(item.key) }
         loading = true; failed = false
         defer { loading = false }
         do {
@@ -1677,7 +1633,6 @@ extension DiscoverDetailView {
                     if details.crew.contains(where: { $0.profile != nil }) { tvPeople(details.crew, title: L10n.text("Crew")) }
                     if !details.genres.isEmpty { tvGenres(details) }
                     if let images = details.stills, !images.isEmpty { tvStills(images) }
-                    if !model.notes.notes.isEmpty { TitleNotesSection(item: followItem, model: model.notes) }
                     if let recommendations = details.recommendations, !recommendations.isEmpty { tvRelated(recommendations) }
                 }
             }.padding(.bottom, 90)
@@ -1744,9 +1699,6 @@ extension DiscoverDetailView {
                             tvIconButton(favorited ? "star.fill" : "star", favorited ? "Remove from Favorites" : "Add to Favorites",
                                          "discover.detail.favorite") { DiscoverFollowing.toggleFavorite(followItem, in: store) }
                         }
-                        if AccountStore.shared.signedIn {
-                            tvIconButton("quote.bubble", "Recommend", "discover.detail.recommend") { recommendShown = true }
-                        }
                         if airing != nil {
                             tvIconButton("calendar", "Air Calendar", "discover.detail.airCalendar") { airCalendarShown = true }
                         }
@@ -1757,7 +1709,6 @@ extension DiscoverDetailView {
                     Text(overview).font(.system(size: 28)).lineLimit(2).lineSpacing(4)
                     Text(metadata).font(.system(size: 26)).opacity(0.65).lineLimit(1)
                     ratings(size: 28)
-                    AudienceRow(item: followItem)
                     if model.loading, details == nil { ProgressView() }
                 }
                 .frame(maxWidth: 1150, alignment: .leading)

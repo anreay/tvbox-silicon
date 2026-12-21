@@ -27,7 +27,6 @@ enum QALaunch {
         case "files": .files
         case "history": .history
         case "settings": .settings
-        case "messages": .messages
         case "more": .more
         default: nil
         }
@@ -633,29 +632,11 @@ enum QALaunch {
         } else if section == self.section, page == "profiles" {
             // `-qaPage profiles`: Settings › Profiles (#1456).
             ProfilesView()
-        } else if section == self.section, page == "account" {
-            // `-qaPage account`: Settings › Account; `-qaAccounts <url>` for a local server (yingxia-accounts test/serve.mjs).
-            AccountView()
-        } else if section == self.section, page == "account-feedback" {
-            // `-qaPage account-feedback`: Settings › Account › Your Feedback (with `-qaAccounts` and `-qaAccountToken`).
-            QAAccountFeedback()
-        } else if section == self.section, page == "pro-testflight" {
-            // `-qaPage pro-testflight`: Settings › Account › Join Yingxia Pro on TestFlight (with `-qaAccounts` and `-qaAccountToken`).
-            #if !os(tvOS)
-            ProTestFlightView()
-            #endif
         } else if section == self.section, page == "trakt" {
             // `-qaPage trakt`: Settings › Trakt (#2957), against a local server with `-qaTrakt http://127.0.0.1:<port>` and a
             // build with TRAKT_CLIENT_ID set; `-qaTraktSignIn 1` opens the sign-in sheet.
             // `-qaTraktItem movie:<tmdb id>` makes a played video count as that movie, for scrobbles without a TMDB match.
             TraktAccountView()
-        } else if section == self.section, page == "leaderboard" {
-            // `-qaPage leaderboard`: Settings › Points Leaderboard (#6855), with `-qaAccounts` (yingxia-accounts test/serve.mjs)
-            // and `-qaAccountToken` for the viewer's own rank; `-qaLeaderboardPeriod 30d` opens the last 30 days.
-            PointsLeaderboardView()
-        } else if section == self.section, page == "points" {
-            // `-qaPage points`: How Points Work.
-            PointsGuideView()
         } else if section == self.section, page == "config-center" {
             QAConfigCenter()
         } else if section == self.section, page == "lan-add" {
@@ -672,22 +653,11 @@ enum QALaunch {
             #if os(tvOS)
             TVAddSourcePage()
             #endif
-        } else if section == self.section, let page, page.hasPrefix("audience-profile:") {
-            // `-qaPage audience-profile:<id>`: that person's profile (with `-qaAccounts`); `-qaShareProfile 1` opens Share
-            // on the viewer's own.
-            let id = String(page.dropFirst("audience-profile:".count))
-            AudienceProfileView(id: id, person: Audience.Person(id: id, name: "", avatar: nil))
-        } else if section == self.section, let page, page.hasPrefix("title:") {
-            // `-qaPage title:<movie|tv>:<TMDB id>`: the title's page; `-qaRecommend 1` opens Recommend on it.
-            QATitlePage(work: String(page.dropFirst("title:".count)))
         } else if section == self.section, page == "tv-sidebar" {
             // `-qaPage tv-sidebar` (Apple TV): Settings › Sidebar (#5975), with or without a subscription.
             #if os(tvOS)
             TVSidebarSettingsView()
             #endif
-        } else if section == self.section, page == "feedback" {
-            // `-qaPage feedback`: Send Feedback, with or without a subscription.
-            FeedbackView()
         } else if section == self.section, let page, let config = store.subscription {
             let parts = page.split(separator: ":", maxSplits: 2).map(String.init)
             switch parts.first {
@@ -778,9 +748,6 @@ enum QALaunch {
             case "novel-list":
                 if let list = NovelStore.shared.lists.dropFirst(Int(parts.dropFirst().first ?? "") ?? 0).first { NovelListView(url: list.address) }
             case "logs": DiagnosticsView()
-            #if os(tvOS)
-            case "telegram": TelegramGroupView()
-            #endif
             #if os(iOS)
             case "playback": PlaybackSettingsView()
             case "privacy": PrivacySettingsView()
@@ -1266,15 +1233,4 @@ enum QADanmaku {
 
 
 #if DEBUG
-/// `-qaPage title:<work>`: looks the title up on TMDB, then shows its page.
-private struct QATitlePage: View {
-    let work: String
-    @State private var item: TMDBCatalog.Item?
-    var body: some View {
-        Group {
-            if let item { DiscoverDetailView(item: item) } else { ProgressView() }
-        }
-        .task { item = await WorkTitles.shared.load(work) }
-    }
-}
 #endif

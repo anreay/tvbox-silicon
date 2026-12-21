@@ -70,8 +70,6 @@ struct SettingsRow<Trailing: View>: View {
     var tint: Color = .gray
     let title: String
     var subtitle: String? = nil
-    /// The Pro or Core tag after the subtitle: a Pro or Core member's feedback, which is taken first.
-    var tag: MemberTag.Kind? = nil
     @ViewBuilder var trailing: Trailing
     var body: some View {
         #if os(tvOS)
@@ -81,10 +79,7 @@ struct SettingsRow<Trailing: View>: View {
                 if let subtitle, !subtitle.isEmpty {
                     HStack(spacing: 10) {
                         Text(subtitle).font(.system(size: 23)).foregroundStyle(.secondary).lineLimit(3)
-                        if let tag { MemberTag(kind: tag) }
                     }
-                } else if let tag {
-                    MemberTag(kind: tag)
                 }
             }
             Spacer(minLength: 32)
@@ -94,7 +89,7 @@ struct SettingsRow<Trailing: View>: View {
         .padding(.horizontal, 28).padding(.vertical, 12)
         .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
         #else
-        LabeledContent { trailing } label: { FormLabel(symbol: symbol, tint: tint, title: title, subtitle: subtitle, tag: tag) }
+        LabeledContent { trailing } label: { FormLabel(symbol: symbol, tint: tint, title: title, subtitle: subtitle) }
         #endif
     }
 }
@@ -888,8 +883,6 @@ struct FormLabel: View {
     var tint: Color = .gray
     let title: String
     var subtitle: String? = nil
-    /// The Pro or Core tag after the subtitle (SettingsRow.tag).
-    var tag: MemberTag.Kind? = nil
     var body: some View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
@@ -897,10 +890,7 @@ struct FormLabel: View {
                 if let subtitle, !subtitle.isEmpty {
                     HStack(spacing: 6) {
                         Text(subtitle).font(.caption).foregroundStyle(.secondary)
-                        if let tag { MemberTag(kind: tag) }
                     }
-                } else if let tag {
-                    MemberTag(kind: tag)
                 }
             }
         } icon: { SettingsIcon(symbol: symbol, tint: tint) }
@@ -1092,7 +1082,6 @@ enum SettingsNote {
 
 struct FormSettingsView: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
     @State private var cloudSummary = ""
     @State private var bilibiliSummary = ""
     @State private var douyinSummary = ""
@@ -1181,25 +1170,7 @@ struct FormSettingsView: View {
             Form { Group {
                 heroSection
 
-            #if !os(iOS)
-            // Who is signed in: their feedback points, and Pro.
-            Section {
-                AccountSettingsRow().settingsAnchor(.account)
-                // Shown where Supporters is (#6855): not in App Store builds, and with extras unlocked.
-                if store.extrasUnlocked, AccountStore.shared.proAvailable { PointsLeaderboardRow() }
-            }
-            #endif
 
-            #if !os(iOS)
-            Section {
-                SettingsLinkRow(symbol: "bubble.left.and.text.bubble.right.fill", tint: Brand.indigo, title: L10n.text("Send Feedback"),
-                                subtitle: L10n.text("Report a problem or share an idea")) { FeedbackView() }
-                    .settingsAnchor(.feedback)
-                SettingsWebRow(symbol: "paperplane.fill", tint: Brand.cyan, title: L10n.text("Telegram Group"),
-                               subtitle: L10n.text("Chat with the developer and other users"), url: Support.telegram)
-                    .settingsAnchor(.telegram)
-            }
-            #endif
 
             #if os(iOS)
             // The library and where it lives, one line each with its state on the right, as in the Settings app.
@@ -1230,28 +1201,7 @@ struct FormSettingsView: View {
             } header: {
                 Text(L10n.text("Library"))
             }
-            // Two tiles side by side, so the way to the developer reads as a place, not two more rows.
-            Section {
-                HStack(spacing: 12) {
-                    // Pushed onto the stack's path via `openRoute`, not `navigationDestination(isPresented:)`: on
-                    // iOS 17 a boolean destination on a pushed Settings page inside a path-bound NavigationStack
-                    // loops layout/updates forever until jetsam kills the app (#2527).
-                    Button { openRoute?(Route { AnyView(FeedbackView()) }) } label: {
-                        SettingsTile(symbol: "bubble.left.and.text.bubble.right.fill", tint: Brand.indigo, title: L10n.text("Send Feedback"),
-                                     subtitle: L10n.text("Report a problem or share an idea"))
-                    }
-                    Button { openURL(Support.telegram) } label: {
-                        SettingsTile(symbol: "paperplane.fill", tint: Brand.cyan, title: L10n.text("Telegram Group"),
-                                     subtitle: L10n.text("Chat with the developer and other users"), external: true)
-                    }
-                }
-                // Its own style per button, so each tile takes its own taps rather than the row's.
-                .buttonStyle(SettingsCardButtonStyle())
-                .settingsCardRow()
-                .settingsAnchor(.feedback)
-            } header: {
-                Text(L10n.text("Help & Feedback"))
-            }
+
             #else
             // Subscriptions, their live plugins and music, comic and book lists, cloud drives and platform sign-ins are
             // added and managed on the Sources tab; this row takes you there.
@@ -1668,45 +1618,15 @@ struct FormSettingsView: View {
             // As in the Settings app: one-line rows with their state on the right, and the notes under
             // each group instead of a second line and a small link inside the row.
             Section {
-                // The app itself: its icon, name and version, and the update state on the right; a tap checks for an
-                // update, or shows the one that's waiting. Builds without an update channel show the app alone.
-                if Updates.channel != .none {
-                    Button {
-                        if updates.available.isEmpty { Task { await updates.check(manual: true) } } else { updates.show() }
-                    } label: { appRow(status: true) }
-                    // Rows that act in place still read like the rows around them, not like links.
-                    .tint(.primary)
-                    .disabled(updates.checking)
-                    .settingsAnchor(.softwareUpdate)
-                } else {
-                    appRow(status: false)
-                }
-                if !updates.currentNotes.isEmpty {
-                    Button(action: updates.showCurrentNotes) {
-                        HStack(spacing: 8) {
-                            FormLabel(symbol: "sparkles", tint: .purple, title: L10n.text("What's New in Version %@", updates.displayVersion))
-                                .foregroundStyle(.primary).lineLimit(1)
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .tint(.primary)
-                    .settingsAnchor(.releaseNotes)
-                }
+                appRow(status: false)
                 FormLink(symbol: "doc.plaintext.fill", tint: .gray, title: L10n.text("Open Source Licenses")) { LicensesView() }
                     .settingsAnchor(.licenses)
             } header: {
                 Text(L10n.text("About"))
             } footer: {
-                VStack(alignment: .leading, spacing: 0) {
-                    if Updates.channel != .none {
-                        if let title = updates.availableTitle { Text(title) }
-                        else if let checked = updates.lastChecked { Text(L10n.text("Last checked %@", checked.formatted(date: .abbreviated, time: .shortened))) }
-                    }
-                    // The page ends on the copyright, centred, as the hero no longer carries it.
-                    Text(Brand.copyright).font(.caption2).foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity).padding(.top, 28)
-                }
+                // The page ends on the copyright, centred, as the hero no longer carries it.
+                Text(Brand.copyright).font(.caption2).foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity).padding(.top, 28)
             }
             #else
             Section {
@@ -1721,48 +1641,16 @@ struct FormSettingsView: View {
                 }
                 .padding(.vertical, 6)
                 .accessibilityElement(children: .combine)
-                if updates.available.isEmpty, Updates.channel != .none {
-                    LabeledContent {
-                        Button { Task { await updates.check(manual: true) } } label: {
-                            if updates.checking { ProgressView().appControlSize(.small) } else { Text(L10n.text("Check Now")) }
-                        }
-                        .disabled(updates.checking)
-                    } label: {
-                        FormLabel(symbol: "checkmark.circle.fill", tint: .green, title: L10n.text("Yingxia is up to date"),
-                                  subtitle: updates.lastChecked.map { L10n.text("Last checked %@", $0.formatted(date: .abbreviated, time: .shortened)) })
-                    }
-                    .settingsAnchor(.softwareUpdate)
-                }
-                #if os(macOS)
-                if let installer = updates.installer {
-                    Toggle(isOn: Binding(get: { installer.automaticallyInstalls }, set: { installer.automaticallyInstalls = $0 })) {
-                        FormLabel(symbol: "arrow.down.circle.fill", tint: .blue, title: L10n.text("Install Updates Automatically"),
-                                  subtitle: L10n.text("Yingxia downloads updates in the background and installs them the next time it quits."))
-                    }
-                    .settingsSwitch()
-                    .settingsAnchor(.autoInstallUpdates)
-                }
-                #endif
-                if !updates.currentNotes.isEmpty {
-                    Button(action: updates.showCurrentNotes) {
-                        FormLabel(symbol: "sparkles", tint: .purple, title: L10n.text("What's New in Version %@", updates.displayVersion))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }.formRowButton()
-                    .settingsAnchor(.releaseNotes)
-                }
                 FormLink(symbol: "doc.plaintext.fill", tint: .gray, title: L10n.text("Open Source Licenses")) { LicensesView() }
                     .settingsAnchor(.licenses)
             } header: {
                 Text(L10n.text("About"))
             } footer: {
-                if store.extrasUnlocked { Text(supportNote) }
             }
             #endif
 
             // The thanks read as an appendix: under About, after the version and the licence, so the page
             // leads with the settings and ends with the credit.
-            if store.extrasUnlocked { ContributorsSection() }
-            if store.extrasUnlocked, AccountStore.shared.proAvailable { SupportersSection() }
         }.settingsRows(glass: true) }
         #if os(iOS)
         // Cards a little closer together than the system's spacing, as the page now leads with cards.
@@ -1842,42 +1730,12 @@ struct FormSettingsView: View {
         .onAppear { Task { traktSignedIn = await TraktAccount.shared.tokens != nil } }
         #endif
         .onAppear { bilibiliSummary = BilibiliAccount.load().summary; douyinSummary = DouyinAccount.load().summary; sourceSignIns = SourceSignIn.all.map { ($0, SourceAccount.load($0.id).summary) }; cloudSummary = CloudProvider.summary() }
-        .task(id: store.extrasUnlocked) {
-            guard store.extrasUnlocked else { return }
-            await ContributorList.shared.check()
-            if AccountStore.shared.proAvailable { await SupporterList.shared.check() }
-        }
     }
 
     @ViewBuilder private var heroSection: some View {
         #if os(iOS)
         // Who is signed in leads, large, like the account card at the top of the Settings app; the app's own name and
         // version are the first row of About. A waiting release is a banner right under the account.
-        Section {
-            AccountHeaderRow().settingsAnchor(.account)
-            // Shown where Supporters is (#6855): not in App Store builds, and with extras unlocked.
-            if store.extrasUnlocked, AccountStore.shared.proAvailable { PointsLeaderboardRow() }
-        }
-        if let title = updates.availableTitle {
-            Section {
-                Button(action: updates.show) {
-                    HStack(spacing: 12) {
-                        SettingsIcon(symbol: "gift.fill", tint: Brand.cyan)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                            Text(L10n.text("New features are waiting for you.")).font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        .lineLimit(1)
-                        Spacer(minLength: 8)
-                        Text(L10n.text("Update")).font(.subheadline.weight(.semibold)).foregroundStyle(Brand.onAccent)
-                            .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(Brand.accent, in: Capsule())
-                    }
-                    .padding(.vertical, 4)
-                }
-                .tint(.primary)
-            }
-        }
         // What the app keeps on this device; opens Local Cache.
         Section {
             Button { openRoute?(Route { AnyView(CacheSettingsView()) }) } label: { StorageUsageCard() }
@@ -1924,20 +1782,6 @@ struct FormSettingsView: View {
             Text(L10n.text("General"))
         }
         #else
-        // As on iOS, the app's name and version sit in About at the bottom (#5511); only a waiting
-        // release leads here.
-        if let title = updates.availableTitle {
-            Section {
-                Button(action: updates.show) {
-                    LabeledContent {
-                        NewBadge()
-                    } label: {
-                        FormLabel(symbol: "gift.fill", tint: Brand.cyan, title: title,
-                                  subtitle: L10n.text("New features are waiting for you."))
-                    }
-                }.formRowButton()
-            }
-        }
         #endif
     }
 
@@ -1960,15 +1804,6 @@ struct FormSettingsView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 8)
-            if status {
-                if updates.checking { ProgressView() }
-                else if !updates.available.isEmpty { NewBadge() }
-                else if updates.lastChecked == nil { Text(L10n.text("Check Now")).foregroundStyle(.secondary).lineLimit(1) }
-                else {
-                    Label(L10n.text("Up to Date"), systemImage: "checkmark.seal.fill")
-                        .labelStyle(UpToDateLabel()).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
@@ -1987,9 +1822,6 @@ struct FormSettingsView: View {
 }
 
 private enum SettingsSearchTarget: Hashable, Sendable {
-    case account
-    case feedback
-    case telegram
     /// The row that opens the Sources tab, where everything below up to `cloudDrive` now lives.
     case sources
     case subscription(String)
@@ -2058,9 +1890,6 @@ private enum SettingsSearchTarget: Hashable, Sendable {
     case errorReports
     case tmdbLookup
     case metadataProxy
-    case softwareUpdate
-    case autoInstallUpdates
-    case releaseNotes
     case licenses
     /// A row that lives on the Playback subpage on iPhone/iPad (#3098). The key is its stable identity.
     case playbackRow(String)
@@ -2076,10 +1905,7 @@ private enum SettingsSearchTarget: Hashable, Sendable {
         case .livePlugins: return "settings.livePlugins"
         case .profiles: return "settings.profiles"
         case .licenses: return "settings.end"
-        #if os(iOS)
-        // One row of two tiles on iPhone and iPad.
-        case .telegram: return Self.feedback.anchor
-        #else
+        #if !os(iOS)
         // Rows of pages the Mac's search can't open: their page's row instead.
         case .followAlerts: return Self.watchNow.anchor
         case .subtitleTranslation: return Self.assistant.anchor
@@ -2139,12 +1965,12 @@ extension SettingsSearchTarget {
 enum SettingsRowAnchor {
     static func named(_ name: String) -> String? {
         let targets: [SettingsSearchTarget] = [
-            .account, .feedback, .telegram, .sources, .profiles, .backup,
+            .sources, .profiles, .backup,
             .iCloudSync, .trakt, .watchNow, .followAlerts, .appIcon, .colorTheme, .appearance, .iconStyle, .mediaBadges, .categoryFilterRows, .ratingSources, .playback, .playURL, .editTabBar, .launchPage, .backStaysInApp,
             .tabBarLabels, .collapseTabBar, .language, .contentScript, .showDanmaku, .danmakuSettings, .bilibiliCast, .playOn,
             .showVideoInfo, .startSpeed, .videoQuality, .playerWindowSize, .skipIntroOutro, .subtitleStyle, .subtitleSources, .subtitleLanguages, .translationEngine, .sharperPicture,
             .smoothMotion, .sdrToHDR, .localCache, .jarRuntime, .diagnostics, .privacy, .errorReports, .tmdbLookup, .metadataProxy,
-            .softwareUpdate, .autoInstallUpdates, .releaseNotes, .licenses,
+            .licenses,
         ]
         // A row of the Playback rows by its key ("playback.liveOnAirBadges"), where the Mac's form draws it.
         if name.hasPrefix("playback.") { return SettingsSearchTarget.playbackRow(String(name.dropFirst(9))).anchor }
@@ -2338,18 +2164,10 @@ private extension FormSettingsView {
 
         let secGeneral = L10n.text("Settings")
         let secSubs = L10n.text("Sources")
-        let secAccounts = L10n.text("Accounts")
         let secPlayback = L10n.text("Playback")
         let secPicture = L10n.text("Picture")
         let secAdvanced = L10n.text("Advanced")
         let secAbout = L10n.text("About")
-
-        add(.account, title: L10n.text("Sign In"), section: secAccounts, subtitle: L10n.text("Feedback points and Pro codes"),
-            keywords: ["account", "pro", "points", "login", "账号", "登录", "积分", "会员"])
-        add(.feedback, title: L10n.text("Send Feedback"), section: secGeneral, subtitle: L10n.text("Report a problem or share an idea"),
-            keywords: ["feedback", "bug", "issue", "report", "反馈", "建议"])
-        add(.telegram, title: L10n.text("Telegram Group"), section: secGeneral, subtitle: L10n.text("Chat with the developer and other users"),
-            keywords: ["telegram", "tg", "group", "chat", "电报", "群组"])
 
         add(.sources, title: L10n.text("Sources & Accounts"), section: secGeneral, subtitle: sourcesSummary,
             keywords: ["sources", "subscriptions", "accounts", "cloud", "drive", "片源", "订阅", "账号", "网盘"])
@@ -2689,20 +2507,6 @@ private extension FormSettingsView {
             keywords: ["proxy", "cloudflare", "tmdb", "douban", "poster", "image", "代理", "豆瓣", "海报", "图片"])
         #endif
 
-        if Updates.channel != .none {
-            add(.softwareUpdate, title: L10n.text("Software Update"), section: secAbout,
-                keywords: ["update", "version", "check", "升级", "更新", "版本"])
-            #if os(macOS)
-            if updates.installer != nil {
-                add(.autoInstallUpdates, title: L10n.text("Install Updates Automatically"), section: secAbout,
-                    keywords: ["auto", "update", "install", "自动更新", "自动安装"])
-            }
-            #endif
-        }
-        if !updates.currentNotes.isEmpty {
-            add(.releaseNotes, title: L10n.text("What's New in Version %@", updates.displayVersion), section: secAbout,
-                keywords: ["release", "notes", "changelog", "what's new", "更新日志"])
-        }
         add(.licenses, title: L10n.text("Open Source Licenses"), section: secAbout,
             keywords: ["license", "open source", "third party", "开源", "协议", "许可"])
 
@@ -4357,7 +4161,6 @@ private struct DiagnosticDetail: View {
 
 struct TVSettingsView: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
     private var openSection = SectionOpener()
     @AppStorage(DanmakuPreference.key) private var showsDanmaku = true
     @AppStorage(VideoEnhancement.upscaleKey) private var upscalesVideo = false
@@ -4399,17 +4202,6 @@ struct TVSettingsView: View {
         TVSettingsLayout {
             TVSettingsHero()
         } list: {
-            if !updates.available.isEmpty { updateSection }
-            TVSettingsSection {
-                AccountSettingsRow()
-                // Shown where Supporters is (#6855): not in App Store builds, and with extras unlocked.
-                if store.extrasUnlocked, AccountStore.shared.proAvailable { PointsLeaderboardRow() }
-            }
-            // First in the list, beside the app: a problem or an idea is one press away.
-            TVSettingsSection {
-                TVSettingsLink(title: L10n.text("Send Feedback")) { FeedbackView() }
-                TVSettingsLink(title: L10n.text("Telegram Group")) { TelegramGroupView() }
-            }
             // Subscriptions, live plugins, cloud drives and platform sign-ins live on the Sources tab now.
             TVSettingsSection(footer: L10n.text("Subscriptions, cloud drives, platform sign-ins and live plugins are added and managed on the Sources tab.")) {
                 Button { openSection(.sites) } label: {
@@ -4580,20 +4372,12 @@ struct TVSettingsView: View {
                 TVSettingsToggle(title: L10n.text("Keep the Source's Own Intro"), isOn: $keepsSourceIntro)
                 TVSettingsToggle(title: L10n.text("Load Pictures and Info Through Yingxia"), isOn: $proxiesMetadata)
             }
-            if updates.available.isEmpty, Updates.channel != .none { updateSection }
-            if store.extrasUnlocked { ContributorsSection() }
-            if store.extrasUnlocked, AccountStore.shared.proAvailable { SupportersSection() }
             TVSettingsSection(title: L10n.text("About"),
                               footer: store.extrasUnlocked ? L10n.text("Supports TVBox JSON subscriptions, M3U / TXT live playlists, and standard type 1 / type 4 JSON APIs. Media formats depend on the device. Local JavaScript and Python plugins are experimental on Mac, and JAR plugins are experimental on every platform; compatibility varies by source.") : nil) {
                 TVSettingsLink(title: L10n.text("Open Source Licenses")) { LicensesView() }
             }
         }
         .tabTitle(L10n.text("Settings"))
-        .task(id: store.extrasUnlocked) {
-            guard store.extrasUnlocked else { return }
-            await ContributorList.shared.check()
-            if AccountStore.shared.proAvailable { await SupporterList.shared.check() }
-        }
     }
 
     private var playbackFooter: String {
@@ -4607,25 +4391,6 @@ struct TVSettingsView: View {
         return count == 1 ? L10n.text("1 subscription") : L10n.text("%lld subscriptions", count)
     }
 
-    private var updateSection: some View {
-        TVSettingsSection(title: L10n.text("Software Update")) {
-            if let title = updates.availableTitle {
-                Button(action: updates.show) {
-                    TVSettingsRowLabel(title: title, chevron: true) { NewBadge() }
-                }.glassRow()
-            } else {
-                TVSettingsAction(title: L10n.text("Check Now"),
-                                 value: updates.checking ? L10n.text("Checking…") : updates.lastChecked.map { L10n.text("Last checked %@", $0.formatted(date: .abbreviated, time: .shortened)) },
-                                 busy: updates.checking) { Task { await updates.check(manual: true) } }
-                    .disabled(updates.checking)
-            }
-            if !updates.currentNotes.isEmpty {
-                Button(action: updates.showCurrentNotes) {
-                    TVSettingsRowLabel(title: L10n.text("What's New in Version %@", updates.displayVersion), chevron: true)
-                }.glassRow()
-            }
-        }
-    }
 }
 
 /// The page frame: a hero column on the left, vertically centred, and the scrolling list on the right.
@@ -5114,373 +4879,6 @@ private struct TVPlayURLPage: View {
 }
 #endif
 
-// MARK: Contributors
-
-/// The last 30 days' contributors that Settings lists, kept between launches and asked for at most every six hours.
-@MainActor @Observable final class ContributorList {
-    static let shared = ContributorList()
-    /// At most this many rows; the list is ranked, so the rest have the fewest commits.
-    static let shown = 20
-    /// Rows shown on Apple TV before the reader asks for the rest.
-    static let collapsed = 3
-    private(set) var people: [Contributor]
-    private var checking = false
-    private let defaults: UserDefaults
-    private static let interval: TimeInterval = 6 * 60 * 60
-    private enum Keys { static let people = "contributors.people", checked = "contributors.checked" }
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        people = defaults.data(forKey: Keys.people).flatMap { try? JSONDecoder().decode([Contributor].self, from: $0) } ?? []
-    }
-
-    /// A failed check keeps the last list and tries again the next time Settings opens.
-    func check() async {
-        guard !checking else { return }
-        if let checked = defaults.object(forKey: Keys.checked) as? Date, Date().timeIntervalSince(checked) < Self.interval { return }
-        checking = true
-        defer { checking = false }
-        // Its own task: Settings restarts its task when it unlocks, and that mustn't cancel the request halfway.
-        let fetch = Task { try await Contributors.fetch() }
-        do {
-            people = try await fetch.value.contributors
-            defaults.set(try? JSONEncoder().encode(people), forKey: Keys.people)
-            defaults.set(Date(), forKey: Keys.checked)
-        } catch {
-            Diagnostics.shared.record(.warning, "contributors", "Contributor list check failed: \(error.localizedDescription)")
-        }
-    }
-
-    static func commits(_ count: Int) -> String { count == 1 ? L10n.text("1 commit") : L10n.text("%lld commits", count) }
-}
-
-/// A contributor's GitHub picture in a circle, or their initial while it loads or when it can't.
-private struct ContributorAvatar: View {
-    let person: Contributor
-    let size: CGFloat
-    var body: some View {
-        AsyncImage(url: person.avatar(points: Int(size.rounded(.up)))) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            Text(person.login.prefix(1).uppercased()).font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary)
-        }
-        .frame(width: size, height: size).clipShape(Circle())
-        .accessibilityHidden(true)
-    }
-}
-
-#if !os(tvOS)
-/// The Contributors and Supporters grids (#5371): cards at least 96 pt wide, 12 pt apart, as many across as fit.
-/// Collapsed, they show two full rows of however many fit, so no window width leaves one card alone on a row
-/// (a Mac window fits five or six; a phone three).
-enum AckGrid {
-    static let minimum: CGFloat = 96, spacing: CGFloat = 12
-    static let columns = [GridItem(.adaptive(minimum: minimum), spacing: spacing)]
-    /// The columns an adaptive grid of this width lays out.
-    static func across(_ width: CGFloat) -> Int { max(1, Int((width + spacing) / (minimum + spacing))) }
-    static func preview(_ across: Int) -> Int { across * 2 }
-}
-#endif
-
-#if os(tvOS)
-/// Everyone with commits in the last 30 days, most first. Apple TV can't open their GitHub pages, so the rows only show them.
-struct ContributorsSection: View {
-    @State private var expanded = false
-    private var list: ContributorList { .shared }
-    var body: some View {
-        if !list.people.isEmpty {
-            TVSettingsSection(title: L10n.text("Contributors"), footer: L10n.text("Ranked by commits in the last 30 days.")) {
-                ForEach(list.people.prefix(expanded ? ContributorList.shown : ContributorList.collapsed)) { person in
-                    HStack(spacing: 18) {
-                        ContributorAvatar(person: person, size: 52)
-                        Text(person.login).font(.system(size: 29, weight: .medium)).lineLimit(1)
-                        Spacer(minLength: 32)
-                        Text(ContributorList.commits(person.commits)).font(.system(size: 27)).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    // The insets of a `glassRow()`, so these line up with the rows that can be selected.
-                    .padding(.horizontal, 28).padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
-                    .accessibilityElement(children: .combine)
-                }
-                if list.people.count > ContributorList.collapsed {
-                    TVSettingsAction(title: L10n.text(expanded ? "Show Less" : "Show All")) { withAnimation { expanded.toggle() } }
-                }
-            }
-        }
-    }
-}
-#else
-/// Everyone with commits in the last 30 days, most first; a row opens the person's GitHub page.
-struct ContributorsSection: View {
-    @State private var expanded = false
-    /// Cards across the grid at its current width (#5371).
-    @State private var across = 3
-    private var list: ContributorList { .shared }
-
-    var body: some View {
-        if !list.people.isEmpty {
-            Section {
-                SettingsCardContainer {
-                    let visible = Array(
-                        list.people.prefix(expanded ? ContributorList.shown : AckGrid.preview(across))
-                    )
-                    VStack(spacing: 0) {
-                        LazyVGrid(
-                            columns: AckGrid.columns,
-                            spacing: 16
-                        ) {
-                            ForEach(visible) { person in
-                                if let profile = person.profile {
-                                    Link(destination: profile) {
-                                        contributorCell(person)
-                                    }
-                                    .tint(.primary)
-                                    .buttonStyle(.plain)
-                                } else {
-                                    contributorCell(person)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onGeometryChange(for: Int.self) { AckGrid.across($0.size.width) } action: { across = $0 }
-                        .padding(8)
-
-                        if list.people.count > AckGrid.preview(across) {
-                            Divider().padding(.horizontal, 16)
-                            Button { expanded.toggle() } label: {
-                                HStack {
-                                    Text(L10n.text(expanded ? "Show Less" : "Show All")).foregroundStyle(.primary)
-                                    Spacer(minLength: 8)
-                                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                        .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 13)
-                                .contentShape(Rectangle())
-                            }
-                            .tint(.primary)
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } header: {
-                Text(L10n.text("Contributors"))
-            } footer: {
-                Text(L10n.text("Ranked by commits in the last 30 days."))
-            }
-        }
-    }
-
-    private func contributorCell(_ person: Contributor) -> some View {
-        VStack(spacing: 6) {
-            ContributorAvatar(person: person, size: 48)
-            Text(person.login).font(.caption).lineLimit(1)
-            Text(ContributorList.commits(person.commits))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-}
-#endif
-
-// MARK: Supporters
-
-/// The last people to buy Pro, newest first (the accounts server's /v1/supporters), kept between launches and asked
-/// for at most once an hour.
-@MainActor @Observable final class SupporterList {
-    static let shared = SupporterList()
-    /// At most this many rows; like Contributors, the rest fold behind a Show All row (#3241).
-    static let shown = 20
-    /// Rows shown on Apple TV before the reader asks for the rest.
-    static let collapsed = 3
-    private(set) var people: [Supporter]
-    private var checking = false
-    private let defaults: UserDefaults
-    private static let interval: TimeInterval = 60 * 60
-    private enum Keys { static let people = "supporters.people", checked = "supporters.checked" }
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        people = defaults.data(forKey: Keys.people).flatMap { try? JSONDecoder().decode([Supporter].self, from: $0) } ?? []
-    }
-
-    /// A failed check keeps the last list and tries again the next time Settings opens.
-    func check() async {
-        guard !checking else { return }
-        if let checked = defaults.object(forKey: Keys.checked) as? Date, Date().timeIntervalSince(checked) < Self.interval { return }
-        checking = true
-        defer { checking = false }
-        // Its own task, as the contributors' check: Settings restarting its task mustn't cancel the request halfway.
-        let fetch = Task { try await Supporters.fetch() }
-        do {
-            people = try await fetch.value.supporters
-            defaults.set(try? JSONEncoder().encode(people), forKey: Keys.people)
-            defaults.set(Date(), forKey: Keys.checked)
-        } catch {
-            Diagnostics.shared.record(.warning, "supporters", "Supporter list check failed: \(error.localizedDescription)")
-        }
-    }
-
-    /// The viewer joined or left the list (Settings › Account): ask again next time.
-    func forget() { defaults.removeObject(forKey: Keys.checked) }
-}
-
-/// A supporter's Telegram picture in a circle, or their initial without one.
-private struct SupporterAvatar: View {
-    let person: Supporter
-    let size: CGFloat
-    var body: some View {
-        AsyncImage(url: person.avatar) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            Text(person.name.prefix(1).uppercased()).font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary)
-        }
-        .frame(width: size, height: size).clipShape(Circle())
-        .accessibilityHidden(true)
-    }
-}
-
-#if os(tvOS)
-/// The last people to buy Pro, newest first; rows only show them, as Contributors' do.
-struct SupportersSection: View {
-    @State private var expanded = false
-    private var list: SupporterList { .shared }
-    var body: some View {
-        if !list.people.isEmpty {
-            TVSettingsSection(title: L10n.text("Supporters"), footer: L10n.text("The latest people to buy Yingxia Pro. Thank you for keeping it going.")) {
-                ForEach(list.people.prefix(expanded ? SupporterList.shown : SupporterList.collapsed)) { person in
-                    HStack(spacing: 18) {
-                        SupporterAvatar(person: person, size: 52)
-                        Text(person.name).font(.system(size: 29, weight: .medium)).lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    // The insets of a `glassRow()`, so these line up with the rows that can be selected.
-                    .padding(.horizontal, 28).padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
-                    .accessibilityElement(children: .combine)
-                }
-                if list.people.count > SupporterList.collapsed {
-                    TVSettingsAction(title: L10n.text(expanded ? "Show Less" : "Show All")) { withAnimation { expanded.toggle() } }
-                }
-            }
-        }
-    }
-}
-#else
-/// The last people to buy Pro, newest first. Names only: the user asked for no dates.
-struct SupportersSection: View {
-    @State private var expanded = false
-    /// Cards across the grid at its current width (#5371).
-    @State private var across = 3
-    private var list: SupporterList { .shared }
-
-    var body: some View {
-        if !list.people.isEmpty {
-            Section {
-                SettingsCardContainer {
-                    let visible = Array(
-                        list.people.prefix(expanded ? SupporterList.shown : AckGrid.preview(across))
-                    )
-                    VStack(spacing: 0) {
-                        LazyVGrid(
-                            columns: AckGrid.columns,
-                            spacing: 16
-                        ) {
-                            ForEach(visible) { person in
-                                supporterCell(person)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onGeometryChange(for: Int.self) { AckGrid.across($0.size.width) } action: { across = $0 }
-                        .padding(8)
-
-                        if list.people.count > AckGrid.preview(across) {
-                            Divider().padding(.horizontal, 16)
-                            Button { expanded.toggle() } label: {
-                                HStack {
-                                    Text(L10n.text(expanded ? "Show Less" : "Show All")).foregroundStyle(.primary)
-                                    Spacer(minLength: 8)
-                                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                        .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 13)
-                                .contentShape(Rectangle())
-                            }
-                            .tint(.primary)
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } header: {
-                Text(L10n.text("Supporters"))
-            } footer: {
-                Text(L10n.text("The latest people to buy Yingxia Pro. Thank you for keeping it going."))
-            }
-        }
-    }
-
-    private func supporterCell(_ person: Supporter) -> some View {
-        VStack(spacing: 6) {
-            SupporterAvatar(person: person, size: 48)
-            Text(person.name).font(.caption).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-}
-#endif
-
-#if os(macOS) || os(iOS)
-/// The app's own language. macOS keeps it under System Settings › General › Language & Region › Applications, where
-/// few look, and iOS shows it under Settings › Yingxia only once the device has a second preferred language (#3617);
-/// Settings writes the same setting (AppleLanguages in the app's own defaults), so they agree. Text is read in that
-/// language at launch, so a change shows after a restart.
-enum AppLanguage {
-    static let key = "AppleLanguages"
-    /// The languages the app is translated into (L10n.supportedLanguages), each named in itself.
-    static let choices: [(code: String, name: String)] = [("en", "English"), ("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"), ("ja", "日本語"), ("ko", "한국어")]
-
-    /// The language chosen for the app, or "" while it follows the system's.
-    static var chosen: String {
-        guard let domain = Bundle.main.bundleIdentifier,
-              let languages = UserDefaults.standard.persistentDomain(forName: domain)?[key] as? [String],
-              let first = languages.first else { return "" }
-        return L10n.resolvedLanguage(first)
-    }
-
-    /// The choice the app was opened with, which its text is in.
-    static let launched = chosen
-
-    static func choose(_ code: String) {
-        if code.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set([code], forKey: key) }
-    }
-
-    #if os(macOS)
-    /// Quits, and opens the app again once this copy has gone, so the two never run at once.
-    @MainActor static func relaunch() {
-        let reopen = Process()
-        reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
-        reopen.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"",
-                            Bundle.main.bundlePath, String(ProcessInfo.processInfo.processIdentifier)]
-        try? reopen.run()
-        NSApp.terminate(nil)
-    }
-    #endif
-}
-#endif
-
 // MARK: Profiles (#1456)
 
 /// Settings › Profiles: one library per person on a shared device. Choosing a profile opens it at once, on Watch Now;
@@ -5808,3 +5206,42 @@ struct MediaBadgesView: View {
         #endif
     }
 }
+
+#if os(macOS) || os(iOS)
+/// The app's own language. macOS keeps it under System Settings › General › Language & Region › Applications, where
+/// few look, and iOS shows it under Settings › Yingxia only once the device has a second preferred language (#3617);
+/// Settings writes the same setting (AppleLanguages in the app's own defaults), so they agree. Text is read in that
+/// language at launch, so a change shows after a restart.
+enum AppLanguage {
+    static let key = "AppleLanguages"
+    /// The languages the app is translated into (L10n.supportedLanguages), each named in itself.
+    static let choices: [(code: String, name: String)] = [("en", "English"), ("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"), ("ja", "日本語"), ("ko", "한국어")]
+
+    /// The language chosen for the app, or "" while it follows the system's.
+    static var chosen: String {
+        guard let domain = Bundle.main.bundleIdentifier,
+              let languages = UserDefaults.standard.persistentDomain(forName: domain)?[key] as? [String],
+              let first = languages.first else { return "" }
+        return L10n.resolvedLanguage(first)
+    }
+
+    /// The choice the app was opened with, which its text is in.
+    static let launched = chosen
+
+    static func choose(_ code: String) {
+        if code.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set([code], forKey: key) }
+    }
+
+    #if os(macOS)
+    /// Quits, and opens the app again once this copy has gone, so the two never run at once.
+    @MainActor static func relaunch() {
+        let reopen = Process()
+        reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
+        reopen.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"",
+                            Bundle.main.bundlePath, String(ProcessInfo.processInfo.processIdentifier)]
+        try? reopen.run()
+        NSApp.terminate(nil)
+    }
+    #endif
+}
+#endif

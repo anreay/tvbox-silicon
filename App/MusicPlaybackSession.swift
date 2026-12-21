@@ -1807,11 +1807,6 @@ typealias MusicTrack = TVCore.MusicTrack
             scrobbled = true
             MusicServerLibrary.shared.scrobble(track, submission: true)
         }
-        // Counted for Popular Songs on Yingxia once 2% of it played, as a title for its audience (MusicCommunityViews.swift).
-        if !listenCounted, let track, let duration, duration > 0, position >= duration * MusicListenReporter.minimumProgress / 100 {
-            listenCounted = true
-            MusicListenReporter.shared.played(track)
-        }
         #if DEBUG
         qaSeekNearEnd()
         #endif
