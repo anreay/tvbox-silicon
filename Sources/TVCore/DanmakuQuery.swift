@@ -13,6 +13,8 @@ public struct DanmakuQuery: Sendable, Equatable {
     public var episode: Int?
     /// The part of a split episode as `CatalogDanmakuMatcher.episodeQualifier` names it ("1" 上, "2" 中, "3" 下), or "".
     public var part: String
+    /// Another cut of the episode as `CatalogDanmakuMatcher.episodeCut` names it ("纯享", "加更"), or "".
+    public var cut: String
     /// A film: its one episode is the catalog's only one.
     public var isMovie: Bool
     public var year: String?
@@ -48,6 +50,7 @@ public struct DanmakuQuery: Sendable, Equatable {
         season = named.season ?? (useHint ? hinted?.season : nil) ?? parsed.season ?? hint?.season
         episode = parsed.episode
         part = parsed.episode == nil ? "" : parsed.part
+        cut = parsed.episode == nil ? "" : DanmakuNames.cut(context.episodeName)
         // A file without an episode number is a film unless TMDB knows it is a series; a named main feature (正片) is
         // read as before.
         isMovie = parsed.episode == nil && parsed.season == nil
@@ -67,6 +70,7 @@ public struct DanmakuQuery: Sendable, Equatable {
     /// The episode's name as the services are asked for it, or nil when nothing surer than the name itself was read.
     public var episodeName: String? {
         if let episode {
+            if !cut.isEmpty { return "第\(episode)期" + (["1": "上", "2": "中", "3": "下"][part] ?? "") + cut }
             let suffix = ["1": "(上)", "2": "(中)", "3": "(下)"][part] ?? ""
             return "第\(episode)集" + suffix
         }
@@ -165,10 +169,19 @@ enum DanmakuNames {
         var season: Int?, episode: Int?, part = "", movieName = false, year: String?
     }
 
+    /// Another cut of the episode, read from the episode's own name: a drive folder's note after
+    /// the file name ("04.mkv【01 第一季 纯享合集】") describes the folder, not this episode, and
+    /// reading 纯享 out of it asked for the pure cut of a main episode (#8726, as #8637 has it for
+    /// the number). `episode` reads "extra" the same way, so a note's 花絮 doesn't silence a main
+    /// episode either.
+    static func cut(_ name: String) -> String {
+        CatalogDanmakuMatcher.episodeCut(core(name))
+    }
+
     static func episode(_ name: String) -> Episode {
-        guard !CatalogDanmakuMatcher.isExtra(name) else { return Episode() }
-        var found = Episode(year: year(in: name))
         var text = core(name)
+        guard !CatalogDanmakuMatcher.isExtra(text) else { return Episode() }
+        var found = Episode(year: year(in: name))
         found.part = CatalogDanmakuMatcher.episodeQualifier(text)
         // A note the drive put after the file name ("…mkv【谷YU2026】") is gone with the extension; one around a whole
         // episode name ("【6】五月的证人") is its number.

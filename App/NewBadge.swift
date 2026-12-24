@@ -1,13 +1,21 @@
+//
+//  NewBadge.swift
+//  TVBox
+//
+//  The "New" pill beside a row with something in it the viewer has not seen. Festival rows show a gift instead.
+//
+
 import SwiftUI
 import TVCore
 
-/// The small "New" tag some rows still carry.
 struct NewBadge: View {
+    var symbol: String?
     var body: some View {
-        Text(L10n.text("New"))
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(Brand.onAccent)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Brand.accent, in: Capsule())
+        Group {
+            if let symbol { Image(systemName: symbol).accessibilityLabel(L10n.text("New")) } else { Text(L10n.text("New")) }
+        }
+        .font(.caption2.weight(.bold)).foregroundStyle(Brand.onAccent)
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(Brand.accent, in: Capsule())
     }
 }

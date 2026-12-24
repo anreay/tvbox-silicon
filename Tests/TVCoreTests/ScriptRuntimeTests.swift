@@ -177,6 +177,30 @@ export default {
     }
 }
 
+/// A call stopped inside `Array.find` freed the element it looked at twice (252ee80c4fd0): the string was gone from under
+/// the scripts that name it, and the app crashed when the runtime closed, as after a cancelled novel search.
+@Test func aCallStoppedInsideFindLeavesTheRuntimeSound() async throws {
+    let source = #"""
+    const names = ['bookName', 'bookAuthor', 'chapterUrl'];
+    const read = book => book.bookName + book.bookAuthor + book.chapterUrl;
+    globalThis.look = skip => { while (skip-- > 0); for (;;) names.find(name => name === 'none'); };
+    export default { async home() { return names.join() + read({ bookName: 1, bookAuthor: 2, chapterUrl: 3 }); } };
+    """#
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("script-find-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let session = try await ScriptSession.start(api: "https://scripts.example/find.js", key: "test", ext: "",
+                                                profile: folder.appendingPathComponent("profile"), label: "test", source: source)
+    // The engine looks for a stop every so many steps: each call starts one step later, so some stop inside `find`.
+    for skip in 0..<4 {
+        let stopped = await session.evaluate("look(\(skip))", within: 0.004)
+        #expect(stopped["error"] != nil)
+    }
+    #expect(try await session.call([:])["result"]?.string == "bookName,bookAuthor,chapterUrl6")
+    session.close()
+    // The runtime is freed on the session's own thread: wait for it, so a crash there fails this test.
+    try await Task.sleep(for: .milliseconds(300))
+}
+
 /// The viewer's cookies (Source Variables › Cookies) come with a call's `drives`: the prelude sends them to their site in
 /// place of the request's own cookie of that name, keeps the request's others, and `ENV` doesn't show them.
 @Test func viewersCookiesGoWithRequestsToTheirSite() async throws {
@@ -211,7 +235,9 @@ export default {
     let bare = try await session.call([:], drives: .object(["base": .string(server.url.absoluteString)]))
     let bareResult = try #require(bare["result"]?.string, "\(bare)")
     let plain = try #require(try JSONDecoder().decode([String: JSONValue].self, from: Data(bareResult.utf8))["checks"]?.object)
-    #expect(plain["none"]?.string == "")
+    // Not "no cookie at all": a test beside this one sets its own on 127.0.0.1 for a moment (`/set`).
+    let sent = try #require(plain["none"]?.string)
+    #expect(!sent.contains("a=1") && !sent.contains("viewer"))
 }
 
 /// Answers every request with its Cookie header. `/set` also sets the cookie `redirectModes=1`, `/clear` removes it.
@@ -385,4 +411,70 @@ final class CookieEchoServer: @unchecked Sendable {
     #expect(try await calls() == 2)
     await runtime.forgetAll()
     #expect(try await calls() == 1)
+}
+
+/// A search can leave a shared promise with no job or timer to resolve it. Opening the source must get a
+/// fresh session after the engine reports that condition (#8022).
+@Test func strandedSearchPromiseDoesNotBreakTheNextHomeRequest() async throws {
+    let name = "pending-\(UUID().uuidString).js", file = ImportedFiles.directory.appendingPathComponent(name)
+    try FileManager.default.createDirectory(at: ImportedFiles.directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data("""
+    let pending;
+    export default {
+        async search() {
+            pending = new Promise(resolve => {
+                const timer = setTimeout(resolve, 1000);
+                clearTimeout(timer);
+            });
+            await pending;
+        },
+        async home() { await pending; return { list: [] }; }
+    };
+    """.utf8).write(to: file)
+    let script = ImportedFiles.address(named: name)
+    let site = Site(key: "pending", name: "Pending", type: 3, api: script.absoluteString, raw: [:])
+    let runtime = ScriptRuntime()
+    func request(_ params: [String: String]) async throws -> [String: JSONValue] {
+        try await runtime.request(site: site, scriptURL: script, params: params, http: HTTPClient(), origin: script.deletingLastPathComponent())
+    }
+    await #expect(throws: TVError.self) { try await request(["wd": "query"]) }
+    #expect(try await request([:])["list"]?.array?.isEmpty == true)
+    await runtime.forgetAll()
+}
+
+/// Sources written for Node call `crypto.createHash`: "crypto is not defined" stopped one on 45 devices. CryptoJS takes
+/// its random numbers from the same global, and a password given to it needs them.
+@Test func scriptsHaveNodesHashesAndRandomNumbers() async throws {
+    let source = #"""
+    import 'assets://js/lib/crypto-js.js';
+    export default { init() {}, home() {
+        const sealed = CryptoJS.AES.encrypt('text', 'password').toString();
+        const values = crypto.getRandomValues(new Uint32Array(600));
+        return JSON.stringify({ class: [], list: [], checks: {
+            md5: crypto.createHash('md5').update('abc').digest('hex'),
+            parts: crypto.createHash('SHA-256').update('a').update(new Uint8Array([98, 99])).digest('hex'),
+            hmac: crypto.createHmac('sha1', 'key').update('abc').digest('base64'),
+            bytes: crypto.createHash('md5').update('abc').digest().length,
+            uuid: crypto.randomUUID(), random: crypto.randomBytes(20).length,
+            varied: new Set(values).size > 500,
+            opened: CryptoJS.AES.decrypt(sealed, 'password').toString(CryptoJS.enc.Utf8)
+        } });
+    } };
+    """#
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("script-test-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let session = try await ScriptSession.start(api: "https://scripts.example/hash.js", key: "hash", ext: "", profile: folder, label: "test", source: source)
+    defer { session.close() }
+    let envelope = try await session.call([:])
+    let result = try #require(envelope["result"]?.string, "\(envelope)")
+    let checks = try #require(try JSONDecoder().decode([String: JSONValue].self, from: Data(result.utf8))["checks"]?.object)
+    #expect(checks["md5"]?.string == "900150983cd24fb0d6963f7d28e17f72")
+    #expect(checks["parts"]?.string == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    #expect(checks["hmac"]?.string == "T9CyFSdu8S8rPkyOysKBFJi2Vvw=")
+    #expect(checks["bytes"]?.int == 16 && checks["random"]?.int == 20)
+    #expect(checks["uuid"]?.string.flatMap(UUID.init(uuidString:)) != nil)
+    #expect(checks["varied"] == .bool(true))
+    #expect(checks["opened"]?.string == "text")
 }

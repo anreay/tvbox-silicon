@@ -130,8 +130,17 @@ private final class DanmakuXMLReader: NSObject, XMLParserDelegate {
         guard name == "d", let p = attributes else { return }
         attributes = nil
         let fields = p.split(separator: ",", omittingEmptySubsequences: false)
-        if fields.count >= 4, let time = Double(fields[0]), let mode = Int(fields[1]), let color = UInt32(fields[3]),
+        if let time = fields.first.flatMap({ Double($0) }), fields.count >= 3, let mode = Int(fields[1]), let color = Self.color(fields),
            let comment = CatalogDanmakuComment(time: time, mode: mode, color: color, text: text) { comments.append(comment) }
+    }
+    /// Bilibili's own lines are time,mode,size,color and four more. Some CatPawOpen bundles write their danmu_api's JSON
+    /// fields into the XML as they are, time,mode,color,[source]: with the source read as the color, every comment was
+    /// dropped (#8803). A line that short whose third field is no text size has its color there.
+    private static func color(_ fields: [Substring]) -> UInt32? {
+        if fields.count > 4 { return UInt32(fields[3]) }
+        guard let third = UInt32(fields[2]) else { return nil }
+        if fields.count == 4, third <= 100, let color = UInt32(fields[3]) { return color }
+        return third
     }
 }
 
@@ -330,11 +339,13 @@ public enum CatalogDanmakuMatcher {
         guard !isExtra(name) else { return nil }
         let candidates = episodes.filter { !isExtra($0.title) && (source == .automatic || $0.provider == source) }
         if let number = explicitEpisodeNumber(name) {
-            let explicit = candidates.filter { explicitEpisodeNumber($0.title) == number }
+            // A variety show's other cuts of an episode share its number too (#8726): never one's comments on another.
+            let cut = episodeCut(name)
+            let explicit = candidates.filter { explicitEpisodeNumber($0.title) == number && episodeCut($0.title) == cut }
             // A split episode's parts share its number: the part the name gives picks one ("第1期上", #1532).
             let part = episodeQualifier(name)
             let parts = explicit.count > 1 ? explicit.filter { episodeQualifier($0.title) == part } : explicit
-            if !explicit.isEmpty { return parts.count == 1 ? parts.first : nil }
+            if !explicit.isEmpty || !cut.isEmpty { return parts.count == 1 ? parts.first : nil }
             let metadata = candidates.filter {
                 explicitEpisodeNumber($0.title) == nil && $0.episodeNumber == number && isUnnamedMain($0.title, seriesTitle: seriesTitle)
             }
@@ -356,6 +367,14 @@ public enum CatalogDanmakuMatcher {
             ("3", #"[(（\[【]\s*下\s*[)）\]】]|下[集篇部]|[后後][篇编編半]|(?<=[期集话話回])\s*下(?![载載])|(?i)\bpart\s*(2|b|two|ii)\b"#),
         ]
         return parts.first { title.range(of: $0.pattern, options: .regularExpression) != nil }?.part ?? ""
+    }
+
+    /// Another cut of a variety show's episode ("第1期纯享版", "第1期加更"), whose comments fit no other cut, or "" for the
+    /// episode itself. A series' "第30集（加更）" is episode 30 released early, not another cut.
+    static func episodeCut(_ title: String) -> String {
+        guard title.range(of: "第\\s*[0-9零〇一二两三四五六七八九十百]+\\s*[集话話回]", options: .regularExpression) == nil else { return "" }
+        return [("纯享", ["纯享", "純享"]), ("加更", ["加更"]), ("未播", ["未播"]), ("衍生", ["衍生"])]
+            .first { $0.1.contains(where: title.contains) }?.0 ?? ""
     }
 
     static func isExtra(_ title: String) -> Bool {
@@ -473,7 +492,11 @@ public enum CatalogDanmakuMatcher {
                         // A bare E/EP marker gives the episode without guessing a season; S##E## stays
                         // unsupported (a season number would risk matching the wrong episode). The bounds
                         // keep sizes, years and source tags ("5.1GB", "2026", "谷YU2026") from matching.
-                        #"(?<![a-z0-9])(?:ep(?:isode)?[. ]?|e)([0-9]{1,4})(?![0-9])"#] {
+                        #"(?<![a-z0-9])(?:ep(?:isode)?[. ]?|e)([0-9]{1,4})(?![0-9])"#,
+                        // The same file with no marker at all: "[1.5GB]1-4K.mp4" (#8588). Only a number with nothing
+                        // but the file's extension or picture size after it. Others may be no episode: a date (10.12第1期),
+                        // a title (12 Monkeys), channels (5.1), a picture size (720) or a frame rate (60 fps).
+                        #"^\[[0-9.]+ ?[kmgt]i?b?\] ?(?!(?:480|540|576|720)\.)([0-9]{1,3})(?:\.(?:mp4|mkv|mp3|m2ts|ts|mov|avi|flv|wmv|rmvb|m4v|webm|iso|strm)|[-_. ]+(?:[48]k|(?:480|720|1080|2160)[pi]))(?![a-z0-9])"#] {
             if let expression = try? NSRegularExpression(pattern: pattern),
                let match = expression.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
                let range = Range(match.range(at: 1), in: value), let number = Int(value[range]), number > 0 { return number }

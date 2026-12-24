@@ -30,8 +30,27 @@ enum ComicPythonSource {
         let cleaned = String((named ?? "").unicodeScalars.filter {
             CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "_"
         })
-        let key = cleaned.isEmpty ? "py_" + String(PluginChecksum.sha256(Data(code.utf8)).prefix(16)) : cleaned
-        return (key, named ?? "Python")
+        guard let named else {
+            return ("py_" + String(PluginChecksum.sha256(Data(code.utf8)).prefix(16)), "Python")
+        }
+        // Reducing a name to ASCII is lossy: "SM涩漫" and "SM漫画" both clean to "SM", and the
+        // second install silently replaced the first under that key, while a name with no
+        // ASCII at all fell back to a digest of the script, so every new version installed
+        // as a different source and its favorites pointed at the old one. A lossy name
+        // therefore carries a digest of the whole name: distinct names stay distinct, and
+        // the key survives a new version of the script as long as the name does. A name
+        // that is already a plain file name keeps it as its key, as before.
+        guard cleaned != named else { return (cleaned, named) }
+        let digest = String(PluginChecksum.sha256(Data((named as NSString).precomposedStringWithCanonicalMapping.utf8)).prefix(16))
+        let prefix = cleaned.isEmpty ? "py" : String(cleaned.prefix(32))
+        return (prefix + "_" + digest, named)
+    }
+
+    /// Whether `key` is the one a spider named `name` was installed under before a lossy name carried its digest: a new
+    /// version of an installed source goes on under it, so its favorites keep pointing at it.
+    static func isEarlierKey(_ key: String, of name: String) -> Bool {
+        let cleaned = String(name.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "_" })
+        return cleaned.isEmpty ? key.hasPrefix("py_") : key == cleaned
     }
 
     /// The string literal a spider's `getName` returns, when it returns one outright.
@@ -48,8 +67,9 @@ enum ComicPythonSource {
 
     /// What the source offers, from `homeContent`: its classes are the categories (their ids
     /// ride as the category params), its filters are the category options, and the home list
-    /// the host merged in is the one explore page. `filterKeys` names the option at each
-    /// position, so a category call can hand the picks back as the spider's `extend` dict.
+    /// the host merged in is the one explore page. `filterKeys` names, per category id, the
+    /// option at each position that category shows, so a category call can hand its picks
+    /// back as the spider's `extend` dict.
     struct Category: Sendable {
         var id: String
         var name: String
@@ -57,9 +77,12 @@ enum ComicPythonSource {
 
     struct Home: Sendable {
         var info: MangaSourceInfo
-        var filterKeys: [String]
+        var filterKeys: [String: [String]]
         var categories: [Category]
         var comics: [MangaComic]
+        /// Why the home list is empty, when the spider or its site said (`msg` beside the
+        /// categories): the explore page shows it instead of an unexplained empty grid.
+        var message: String = ""
     }
 
     static func home(_ value: [String: Any], key: String, name: String) -> Home {
@@ -68,34 +91,48 @@ enum ComicPythonSource {
             guard let id = MangaValue.string(item["type_id"]), !id.isEmpty else { continue }
             categories.append(Category(id: id, name: MangaValue.string(item["type_name"]) ?? id))
         }
-        // Filters are per category; the reader shows one option list, so groups are unioned
-        // by key in class order, choices included.
+        // Filters are per category in TVBox (`filters[type_id]`): a group, choices included,
+        // belongs only to the category that declared it. Each group therefore becomes its
+        // own option limited to that category (`showWhen`, as Venera options declare it), and
+        // `filterKeys` keeps that category's keys in the order its visible options hand their
+        // picks back. Unioning groups by key across categories showed every category the
+        // others' filters and sent foreign keys and values in `extend`.
         let filters = value["filters"] as? [String: Any] ?? [:]
-        var filterKeys: [String] = []
-        var groups: [String: (label: String, choices: [(value: String, text: String)], fallback: String?)] = [:]
+        var options: [MangaSourceInfo.Option] = []
+        var filterKeys: [String: [String]] = [:]
         for category in categories {
+            var keys: [String] = []
+            var seen: [String: Int] = [:]
             for group in filters[category.id] as? [[String: Any]] ?? [] {
                 guard let filterKey = MangaValue.string(group["key"]), !filterKey.isEmpty else { continue }
-                if groups[filterKey] == nil {
-                    filterKeys.append(filterKey)
-                    groups[filterKey] = (MangaValue.string(group["name"]) ?? filterKey, [], MangaValue.string(group["init"]))
-                }
-                guard var entry = groups[filterKey] else { continue }
+                var choices: [(value: String, text: String)] = []
                 for choice in group["value"] as? [[String: Any]] ?? [] {
                     guard let choiceValue = MangaValue.string(choice["v"]) else { continue }
-                    if !entry.choices.contains(where: { $0.value == choiceValue }) {
-                        entry.choices.append((choiceValue, MangaValue.string(choice["n"]) ?? choiceValue))
+                    if !choices.contains(where: { $0.value == choiceValue }) {
+                        choices.append((choiceValue, MangaValue.string(choice["n"]) ?? choiceValue))
                     }
                 }
-                groups[filterKey] = entry
+                guard !choices.isEmpty else { continue }
+                if let index = seen[filterKey] {
+                    // One category declaring a key twice: its choices join the first group,
+                    // so the category still shows and sends that key once.
+                    for choice in choices where !options[index].choices.contains(where: { $0.value == choice.value }) {
+                        options[index].choices.append(choice)
+                    }
+                    continue
+                }
+                seen[filterKey] = options.count
+                keys.append(filterKey)
+                options.append(MangaSourceInfo.Option(type: "select",
+                                                      label: MangaValue.string(group["name"]) ?? filterKey,
+                                                      choices: choices,
+                                                      defaultValue: MangaValue.string(group["init"]),
+                                                      showWhen: [category.name]))
             }
+            // A repeated type_id declares the same filters; the first key list stands, so
+            // the keys stay position for position with either entry's visible options.
+            if filterKeys[category.id] == nil { filterKeys[category.id] = keys }
         }
-        let options = filterKeys.compactMap { filterKey -> MangaSourceInfo.Option? in
-            guard let group = groups[filterKey], !group.choices.isEmpty else { return nil }
-            return MangaSourceInfo.Option(type: "select", label: group.label, choices: group.choices,
-                                          defaultValue: group.fallback)
-        }
-        let keptKeys = filterKeys.filter { groups[$0]?.choices.isEmpty == false }
         let info = MangaSourceInfo(
             name: name, key: key, version: "",
             explore: [MangaSourceInfo.ExplorePage(title: name, type: "singlePage", paged: false)],
@@ -104,8 +141,9 @@ enum ComicPythonSource {
                 name: "", itemType: "category", categories: categories.map(\.name),
                 params: categories.map { Optional($0.id) })],
             categoryOptions: options, hasCategoryComics: !categories.isEmpty, canSearch: true)
-        return Home(info: info, filterKeys: keptKeys, categories: categories,
-                    comics: comics(value["list"], source: key))
+        return Home(info: info, filterKeys: filterKeys, categories: categories,
+                    comics: comics(value["list"], source: key),
+                    message: Diagnostics.redact(MangaValue.string(value["comicFailure"] ?? value["msg"]) ?? ""))
     }
 
     /// The `extend` dict for a category call: the reader's positional picks under their

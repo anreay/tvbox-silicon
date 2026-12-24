@@ -67,8 +67,14 @@ struct PlayerEpisodesSheet: View {
     @State private var page: Int?
     /// The same 倒序 as the video's page.
     @AppStorage("episodesReversed") private var reversesEpisodes = false
+    /// The same 选集封面 as the video's page.
+    @AppStorage("episodesShowCovers") private var showsEpisodeCovers = false
+    /// Settings › Playback: leave the fast lines out of the line picker (#4447).
+    @StoredSetting(PlaybackLineFilter.hideFastKey) private var hideFastLines = false
     /// The viewer chose an episode here: the sheet closes once it plays.
     @State private var picked = false
+    /// The Other Seasons sheet (#7743): the player's 选集 can switch to another season of the same series.
+    @State private var showsSeasons = false
 
     /// The Episodes button's symbol, which the player's wait also shows when another line may be faster.
     static let symbol = "rectangle.stack"
@@ -142,13 +148,25 @@ struct PlayerEpisodesSheet: View {
             guard playing.url.scheme != DownloadLibrary.scheme else { return }
             await lookUp()
         }
+        .sheet(isPresented: $showsSeasons) {
+            let origin = playing
+            if let catalog = store.catalog(for: origin) {
+                SeasonsSheet(video: catalog.video, client: catalog.client, appColorScheme: nil,
+                             play: { video, episode in
+                                 picked = true
+                                 store.selectEpisode(episode, from: origin, season: video)
+                             }, open: nil, inPlayer: true)
+                    .environment(store)
+            }
+        }
     }
 
     private func cachedContent(_ allItems: [DownloadItem]) -> some View {
         let current = allItems.first { $0.id == playing.url.host() }
         var seen = Set<String>()
-        let flags = allItems.map(\.source.flag).filter { seen.insert($0).inserted }
-        let flag = selectedFlag.flatMap { flags.contains($0) ? $0 : nil } ?? current?.source.flag ?? flags.first ?? ""
+        let allFlags = allItems.map(\.source.flag).filter { seen.insert($0).inserted }
+        let flags = PlaybackLineFilter.visible(allFlags, hideFast: hideFastLines)
+        let flag = PlaybackLineFilter.preferredFlag(allFlags, current: selectedFlag ?? current?.source.flag, hideFast: hideFastLines) ?? ""
         let items = allItems.filter { $0.source.flag == flag }
         let pages = EpisodePages.pages(count: items.count)
         let index = current.flatMap { current in items.firstIndex { $0.id == current.id } }
@@ -296,9 +314,10 @@ struct PlayerEpisodesSheet: View {
     private func content(_ catalog: PlaybackCatalog) -> some View {
         let episodes = catalog.video.episodes
         var seen = Set<String>()
-        let flags = episodes.map(\.flag).filter { seen.insert($0).inserted }
+        let allFlags = episodes.map(\.flag).filter { seen.insert($0).inserted }
+        let flags = PlaybackLineFilter.visible(allFlags, hideFast: hideFastLines)
         let current = playing.historyContext?.episode(in: episodes)
-        let flag = selectedFlag.flatMap { flags.contains($0) ? $0 : nil } ?? current?.flag ?? flags.first ?? ""
+        let flag = PlaybackLineFilter.preferredFlag(allFlags, current: selectedFlag ?? current?.flag, hideFast: hideFastLines) ?? ""
         let items = episodes.filter { $0.flag == flag }
         let marks = watchMarks(items)
         // A long series in pages of 50 or 100, opening at the one with the episode playing (#1464).
@@ -309,10 +328,10 @@ struct PlayerEpisodesSheet: View {
         // TMDB hasn't answered, tiles with the episodes' numbers, also as on the page, so its stills fade into the same
         // tiles: even the answer this device kept arrives a moment after the sheet opens, and rows turning into tiles
         // then drew every tile at a row's width, shrinking, over the others.
-        let tiles = !tmdb.episodeTiles(items).isEmpty || (tmdbPending(catalog) && items.count <= 60)
+        let tiles = showsEpisodeCovers || !tmdb.episodeTiles(items).isEmpty || (tmdbPending(catalog) && items.count <= 60)
         return ScrollView {
             EpisodePagesColumn {
-                header(catalog, count: items.count)
+                header(catalog, count: items.count, offersCovers: items.count > 1 && !tmdbPending(catalog) && tmdb.episodeTiles(items).isEmpty)
                 if flags.count > 1 {
                     SourceStrip(items: flags.map { .init(id: $0, name: $0.isEmpty ? L10n.text("Play") : $0) }, selection: flag) {
                         selectedFlag = $0; page = nil
@@ -329,7 +348,7 @@ struct PlayerEpisodesSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 grid(shownPage.map { Array(items[pages[$0]]) } ?? items, tiles: tiles, labels: catalog.labels, details: catalog.details, current: current?.id,
-                     marks: marks)
+                     marks: marks, poster: catalog.video.poster, posterHeaders: catalog.video.posterHeaders)
             }
             .padding(16)
         }
@@ -349,12 +368,40 @@ struct PlayerEpisodesSheet: View {
     }
 
     /// The title and how many episodes the line has, with 倒序 beside them as on the video's page.
-    private func header(_ catalog: PlaybackCatalog, count: Int) -> some View {
+    private func header(_ catalog: PlaybackCatalog, count: Int, offersCovers: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(catalog.video.name).font(.headline).lineLimit(1)
             Text("\(count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
             Spacer(minLength: 8)
+            if SeasonsButton.offered(for: catalog.video, episodes: count, site: catalog.client.site) {
+                Button { showsSeasons = true } label: {
+                    HStack(spacing: 3) {
+                        Text(L10n.text("Other Seasons"))
+                        Image(systemName: "chevron.down").font(.caption.weight(.semibold))
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Brand.accent)
+                    .frame(minHeight: 32).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("Other Seasons"))
+                .accessibilityLabel(L10n.text("Other Seasons"))
+                .accessibilityIdentifier("player.seasons")
+            }
             if tmdb.details != nil { TMDBBadge() }
+            if offersCovers {
+                Button { showsEpisodeCovers.toggle() } label: {
+                    Image(systemName: showsEpisodeCovers ? "photo.fill" : "photo")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(showsEpisodeCovers ? Brand.accent : Color.secondary)
+                        .frame(minWidth: 32, minHeight: 32).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("Episode Covers"))
+                .accessibilityLabel(L10n.text("Episode Covers"))
+                .accessibilityAddTraits(showsEpisodeCovers ? .isSelected : [])
+                .accessibilityIdentifier("episodes.covers")
+            }
             Button { reversesEpisodes.toggle() } label: {
                 Image(systemName: "arrow.up.arrow.down")
                     .font(.subheadline.weight(.semibold))
@@ -374,7 +421,7 @@ struct PlayerEpisodesSheet: View {
     }
 
     private func grid(_ items: [Episode], tiles showsStills: Bool, labels: [Episode.ID: String], details: [Episode.ID: EpisodeFileInfo.Detail],
-                      current: Episode.ID?, marks: EpisodeWatchMarks) -> some View {
+                      current: Episode.ID?, marks: EpisodeWatchMarks, poster: URL?, posterHeaders: [String: String]) -> some View {
         let stills = tmdb.episodes(items)
         let titles = Dictionary(items.map {
             ($0.id, EpisodeLabels.displayLabel(labels[$0.id] ?? EpisodeRow.title($0.name)))
@@ -403,7 +450,10 @@ struct PlayerEpisodesSheet: View {
                 } label: {
                     if showsStills {
                         TMDBEpisodeTile(name: title, info: stills[episode.id], detail: details[episode.id], current: isCurrent, loading: loading, width: nil,
-                                        backdrops: tmdb.episodeBackdrops, watch: marks.state(episode.id))
+                                        backdrops: tmdb.episodeBackdrops.isEmpty && showsEpisodeCovers
+                                            ? [poster].compactMap { $0 } : tmdb.episodeBackdrops,
+                                        backdropHeaders: tmdb.episodeBackdrops.isEmpty && showsEpisodeCovers ? posterHeaders : [:],
+                                        watch: marks.state(episode.id))
                     } else {
                         EpisodeCell(title: title, detail: details[episode.id], current: isCurrent, loading: loading, compact: short, whole: rows,
                                     watch: marks.state(episode.id))

@@ -108,6 +108,36 @@ enum VideoEnhancement {
     }
 }
 
+#if !os(tvOS)
+/// Whether Low Power Mode is on, for the views that say what it pauses.
+@MainActor @Observable final class LowPowerMode {
+    static let shared = LowPowerMode()
+    private(set) var isOn = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private init() {
+        // Posted on any thread.
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
+            Task { @MainActor in LowPowerMode.shared.isOn = ProcessInfo.processInfo.isLowPowerModeEnabled }
+        }
+    }
+}
+
+/// Under the picture switches while Low Power Mode pauses them (`VideoEnhancer.allowed`): a switch stayed on with nothing
+/// to say why the video wasn't smoother. Nothing while Low Power Mode or every switch is off.
+struct EnhancementPausedNote: View {
+    @AppStorage(VideoEnhancement.upscaleKey) private var upscales = false
+    @AppStorage(VideoEnhancement.smoothKey) private var smooths = false
+    @AppStorage(VideoEnhancement.hdrKey) private var converts = false
+
+    var body: some View {
+        if VideoEnhancement.offered, upscales || smooths || converts, LowPowerMode.shared.isOn {
+            Label(L10n.text("Low Power Mode is on, so Smooth Motion, Sharper Picture and SDR to HDR are paused."), systemImage: "battery.25percent")
+                .accessibilityIdentifier("enhancement.lowPower")
+        }
+    }
+}
+#endif
+
 struct VideoEnhancementOptions: Equatable, Sendable {
     var upscale = false
     /// Apple's scaler, or the model chains of Anime4K or Waifu2x, best first: a device that can't keep up with one
@@ -315,7 +345,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         #endif
         let current = (next.upscale || next.smooth || next.hdr) ? player.currentItem : nil
         if current !== item || (current != nil && output == nil) {
-            if let item, let output { item.remove(output) }
+            if let item, let output { item.keepingPlace { item.remove(output) } }
             if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
             jumpObserver = nil
             item = current; output = nil
@@ -326,7 +356,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                     kCVPixelBufferIOSurfacePropertiesKey as String: [String: String](),
                     kCVPixelBufferMetalCompatibilityKey as String: true])
-                current.add(made)
+                current.keepingPlace { current.add(made) }
                 output = made
                 jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: current, queue: .main) { [weak engine] _ in
                     engine?.discontinuity()
@@ -527,6 +557,38 @@ private protocol EnhancementEngine: AnyObject, Sendable {
     }
 }
 #endif
+
+extension AVPlayerItem {
+    /// Adds or removes a video output without losing the place. AVPlayer rebuilds the item's picture for it, and some
+    /// files (IMDb's trailers) then start over from 0, as long as nothing was sought in them (#6849). The jump comes
+    /// 0.1–0.2 s later: going back to where it was takes one seek, which every other video is spared.
+    @MainActor func keepingPlace(_ change: () -> Void) {
+        let place = currentTime()
+        guard status == .readyToPlay, place.seconds.isFinite, place.seconds > 1 else { return change() }
+        let watch = PlaceWatch()
+        watch.token = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: self, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, watch.token != nil, self.currentTime().seconds < 0.5 else { return }
+                watch.end()
+                Diagnostics.shared.record(.info, "player", "output change went back to the start, returning to \(Int(place.seconds))s")
+                self.seek(to: place, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+            }
+        }
+        change()
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            watch.end()
+        }
+    }
+
+    @MainActor private final class PlaceWatch {
+        var token: NSObjectProtocol?
+        func end() {
+            if let token { NotificationCenter.default.removeObserver(token) }
+            token = nil
+        }
+    }
+}
 
 /// Where the enhanced picture is drawn: the session's layer, sized to the player's own picture.
 struct EnhancedVideoSurface: View {

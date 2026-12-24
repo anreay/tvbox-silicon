@@ -75,6 +75,11 @@ public actor ScriptRuntime {
         let envelope = try await session.call(params, drives: DriveAccess.call?.payload ?? .object([:]))
         DriveAccess.call?.absorb(envelope)
         if let message = PluginFailure.message(envelope) {
+            // The spider can keep a promise whose last callback was cancelled. Once QuickJS finds no way
+            // to settle it, retire this session after its callers finish. Never replay a source action (#8022).
+            if envelope["errorCode"]?.string == "stranded_promise", sessions[key] === session {
+                retired.insert(key)
+            }
             Diagnostics.shared.record(.error, "script.request", PluginFailure.diagnostic(source: site.key, envelope))
             throw TVError.unsupported(message)
         }
@@ -142,6 +147,7 @@ public actor ScriptRuntime {
         let left = busy[key, default: 1] - 1
         busy[key] = left > 0 ? left : nil
         if left <= 0, retired.remove(key) != nil {
+            recent.removeAll { $0 == key }
             sessions.removeValue(forKey: key)?.close()
             scripts[key] = nil
         }
@@ -251,6 +257,43 @@ enum ScriptModuleCache {
                 count += 1; bytes += entry.size
             }
         }
+    }
+}
+
+/// One download of a module at a time: many sources started together (a search) load the same libraries, and each one's
+/// own copy of the answer, its text and its JSON at once ran a phone out of memory.
+final class ScriptModuleDownloads: @unchecked Sendable {
+    static let shared = ScriptModuleDownloads()
+    private final class Download { var source: String?; var done = false }
+    private let condition = NSCondition()
+    private var running: [String: Download] = [:]
+    /// How many callers wait for another's download (tests).
+    private(set) var waiting = 0
+
+    /// Runs `load`, or waits for the one already running for `address` and returns its source. When that one fails, or was
+    /// stopped with the source that began it, the caller loads the module itself. Blocks. Throws when `stopped` says so.
+    func source(_ address: String, stopped: () -> Bool, load: () throws -> String) throws -> String {
+        condition.lock()
+        if let other = running[address] {
+            waiting += 1
+            while !other.done, !stopped() { condition.wait(until: Date().addingTimeInterval(0.1)) }
+            waiting -= 1
+            let (done, source) = (other.done, other.source)
+            condition.unlock()
+            if let source { return source }
+            guard done else { throw CancellationError() }
+            return try load()
+        }
+        let mine = Download()
+        running[address] = mine
+        condition.unlock()
+        var source: String?
+        defer {
+            condition.withLock { mine.source = source; mine.done = true; running[address] = nil; condition.broadcast() }
+        }
+        let loaded = try load()
+        source = loaded
+        return loaded
     }
 }
 
@@ -379,7 +422,8 @@ final class ScriptSession: @unchecked Sendable {
         if let value = envelope["value"]?.object { return value }
         let error = envelope["error"]?.string ?? "The script failed"
         // A call that ran out of its time is a slow source, said as such (PluginFailure), not a script error.
-        return ["error": .string(error), "errorCode": .string(error.contains("did not finish in time") ? "source_timeout" : "script_error")]
+        let code = envelope["errorCode"]?.string ?? (error.contains("did not finish in time") ? "source_timeout" : "script_error")
+        return ["error": .string(error), "errorCode": .string(code)]
     }
 
     private func evaluate(_ expression: String, seconds: Double, token: ScriptCancellation) -> [String: JSONValue]? {
@@ -605,6 +649,15 @@ final class ScriptBridge: @unchecked Sendable {
         // A development server's modules (`yingxia serve`) are always loaded afresh.
         let developing = URL(string: address).map { DeveloperServer.shared.reports($0) } ?? false
         if !developing, let cached = ScriptModuleCache.source(file, within: ScriptModuleCache.fresh) { return cached }
+        if developing { return try download(address, to: file) }
+        let request = request
+        return try ScriptModuleDownloads.shared.source(address, stopped: { request.map { $0.cancelled || $0.deadline.timeIntervalSinceNow <= 0 } ?? false }) {
+            // Another source's download can have ended since the look above.
+            try ScriptModuleCache.source(file, within: ScriptModuleCache.fresh) ?? download(address, to: file)
+        }
+    }
+
+    private func download(_ address: String, to file: URL) throws -> String {
         let answer = try JSONDecoder().decode([String: JSONValue].self, from: Data(try ScriptHTTP.perform(String(decoding: JSONSerialization.data(withJSONObject: ["url": address, "timeout": 20000]), as: UTF8.self), scope: request).utf8))
         if let code = answer["code"]?.int, (200..<300).contains(code), let source = answer["content"]?.string, !source.isEmpty {
             ScriptModuleCache.save(source, to: file)

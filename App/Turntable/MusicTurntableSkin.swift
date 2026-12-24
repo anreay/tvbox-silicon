@@ -548,6 +548,8 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .frame(width: 150, alignment: .leading)
+            .contentShape(.rect)
+            .simultaneousGesture(trackSwipe(music))
             transport(music, size: 17, play: 44)
             MusicScrubber().frame(maxWidth: .infinity).padding(.top, 14)
             MusicLikeCurrentButton(size: 16, frame: 36, off: .white.opacity(0.55))
@@ -595,6 +597,8 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
                         .font(.system(size: 15)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+                .simultaneousGesture(trackSwipe(music))
                 MusicLikeCurrentButton(size: 20, frame: 40, off: .white.opacity(0.8)) { Circle().fill(.clear).glassSurface(.regular, in: Circle()) }
             }
             MusicScrubber()
@@ -612,6 +616,20 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
         .background {
             LinearGradient(colors: [.clear, .black.opacity(0.45), .black.opacity(0.6)], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
+        }
+    }
+    /// Swipe over the title and byline to change tracks. The 3D stage keeps its gestures for orbiting the deck and
+    /// browsing records, and the scrubber, buttons and lyrics retain their own touch regions (#5167).
+    private func trackSwipe(_ music: MusicPlaybackSession) -> some Gesture {
+        DragGesture(minimumDistance: 24).onEnded { value in
+            guard live, music.track != nil else { return }
+            switch TurntableTrackSwipe.direction(dx: Double(value.translation.width), dy: Double(value.translation.height)) {
+            case .next:
+                if music.canAdvance { music.next() }
+            case .previous:
+                if music.queue != nil { music.previous() }
+            case nil: break
+            }
         }
     }
     #endif
@@ -700,7 +718,8 @@ private struct TurntableStageSync: View {
 
 /// What the stage follows: when any of it changes, the stage hears.
 private struct TurntableSync: Equatable {
-    let queue: [String]
+    // Share the queue's buffer across ticks. Mapping every ID also missed a cover arriving for the same song.
+    let queue: [MusicTrack]
     let index: Int?
     let playing: Bool
     let progress: Double
@@ -713,7 +732,7 @@ private struct TurntableSync: Equatable {
     let deck: TurntableDeck?
 
     @MainActor init(music: MusicPlaybackSession, size: CGSize, top: CGFloat, bottom: CGFloat, browsing: Bool, lyrics: Bool, deck: TurntableDeck?) {
-        queue = music.queue?.tracks.map(\.id) ?? []
+        queue = music.queue?.tracks ?? []
         index = music.queue?.index
         playing = music.isPlaying
         // Fine enough for the arm, coarse enough not to sync on every tick.

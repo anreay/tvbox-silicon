@@ -4,6 +4,9 @@ import TVCore
 struct LiveView: View {
     @Environment(Store.self) private var store
     @State private var query = ""
+    /// Submitting a search, or picking a recent one, puts the keyboard away, as Global Search does: the
+    /// results were left under it (#8731).
+    @FocusState private var searchFocused: Bool
     #if !os(tvOS)
     @State private var editing = false
     #endif
@@ -30,7 +33,7 @@ struct LiveView: View {
                                 let past = SearchHistory.decode(historyData)
                                 RecentSearches(history: past, clear: { historyData = Data() },
                                                remove: { historyData = SearchHistory.encode(SearchHistory.removing($0, from: past)) }) { item in
-                                    query = item; remember(item)
+                                    query = item; remember(item); searchFocused = false
                                 }
                                 LiveSourceGrid(sources: sources, grouped: true)
                                 #if os(tvOS)
@@ -39,6 +42,12 @@ struct LiveView: View {
                                     Label(L10n.text("Hide or Show Live TV"), systemImage: "eye.slash")
                                 }
                                 .buttonStyle(.bordered)
+                                if !store.checkablePlaylists.isEmpty {
+                                    RouteLink { LiveSourceCheckView() } label: {
+                                        Label(L10n.text("Check Live Sources"), systemImage: "checklist")
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                                 #endif
                             }
                             // The page's full width, at its leading edge: with every playlist section folded and no
@@ -51,7 +60,10 @@ struct LiveView: View {
                     }.pageContainer()
                 }
                 .catalogSearchable(text: $query, prompt: L10n.text("Search live rooms and channels"))
-                .onSearchSubmit { remember(query) }
+                #if !os(tvOS)
+                .searchFieldFocused($searchFocused)
+                #endif
+                .onSearchSubmit { remember(query); searchFocused = false }
                 // Merge Channels Across Playlists reads the playlists while the viewer picks one.
                 .task { store.refreshLiveLineIndex() }
                 #if os(macOS)
@@ -89,7 +101,12 @@ struct LiveView: View {
         .toolbar {
             // Hiding a platform, bringing one back, and adding or removing a playlist (#601, #837).
             if !store.allLiveSources.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if !store.checkablePlaylists.isEmpty {
+                        RouteLink { LiveSourceCheckView() } label: { Image(systemName: "checklist") }
+                            .accessibilityLabel(L10n.text("Check Live Sources"))
+                            .accessibilityIdentifier("live.checkSources")
+                    }
                     Button(L10n.text("Edit")) { editing = true }.accessibilityIdentifier("live.edit")
                 }
             }
@@ -788,6 +805,11 @@ struct FavoritesView: View {
     /// Two posters to a row on a phone, or the usual three (#4469).
     @StoredSetting(FavoritePosterSize.key) private var posterSize = FavoritePosterSize.medium
     @State private var naming: FavoriteFolderNaming?
+    /// The favorites chosen while the page is selecting, by key, to put in a folder or remove together (#8922, #8885);
+    /// nil when it isn't.
+    @State private var selected: Set<String>?
+    @State private var confirmsRemoval = false
+    @State private var playlistNaming: VideoPlaylistNaming?
     #endif
     /// The chosen folder while it exists.
     private var folder: FavoriteFolder? {
@@ -795,6 +817,16 @@ struct FavoritesView: View {
         return store.favorites.folder(id: String(filterKind.dropFirst(Self.folderPrefix.count)))
     }
     private static let folderPrefix = "folder:"
+    /// The chosen video playlist (#6024), as `playlist:<id>`, while it exists. An older build reads it as no kind.
+    private var playlist: VideoPlaylist? {
+        guard filterKind.hasPrefix(Self.playlistPrefix) else { return nil }
+        return store.videoPlaylists.playlist(id: String(filterKind.dropFirst(Self.playlistPrefix.count)))
+    }
+    private static let playlistPrefix = "playlist:"
+    /// Nothing to show: no favorites, no Discover movies asked for, and no video playlist.
+    private var isEmpty: Bool {
+        store.visibleFavorites.isEmpty && (!showsDiscoverMovies || store.followedTitles.titles.isEmpty) && store.videoPlaylists.playlists.isEmpty
+    }
     /// The chosen kind while there are favorites of it; else everything, so the page is never empty.
     private var filter: FavoriteKind? {
         FavoriteKind(rawValue: filterKind).flatMap { store.visibleKinds.contains($0) ? $0 : nil }
@@ -828,15 +860,24 @@ struct FavoritesView: View {
     /// when the viewer asks for them they show with everything, and with Films, which is what they are (#6854). They
     /// are in no folder.
     private var movies: [FollowedTitle] {
-        guard showsDiscoverMovies, folder == nil, filter == nil || filter == .video else { return [] }
+        guard showsDiscoverMovies, !selecting, folder == nil, playlist == nil, filter == nil || filter == .video else { return [] }
         let titles = store.followedTitles.titles
         let typed = SourceNameMatch.Query(query)
         guard !typed.isEmpty else { return titles }
         return titles.filter { SourceNameMatch.matches(typed, $0.name) }
     }
+    /// The page is selecting: its cards are ticked, not opened. Never on Apple TV, and not in a playlist, whose entries
+    /// have their own menus.
+    private var selecting: Bool {
+        #if os(tvOS)
+        false
+        #else
+        selected != nil && playlist == nil
+        #endif
+    }
     var body: some View {
         Group {
-            if store.visibleFavorites.isEmpty && (!showsDiscoverMovies || store.followedTitles.titles.isEmpty) {
+            if isEmpty {
                 EmptyPage(symbol: AppSection.favorites.icon, title: L10n.text("No Favorites Yet"),
                           message: L10n.text("Save a live channel, a video, an episode, a song, or a cloud file with the heart."),
                           action: AppSection.live.title, actionSymbol: AppSection.live.icon, perform: { store.section = .live })
@@ -848,21 +889,27 @@ struct FavoritesView: View {
                         if let error = store.favorites.persistenceError {
                             StatusNotice(text: L10n.text("Unable to save favorites: %@", error))
                         }
+                        if let error = store.videoPlaylists.persistenceError { StatusNotice(text: error) }
                         filterBar
-                        if shelf.isEmpty && movies.isEmpty {
-                            if !query.isEmpty {
-                                EmptyResults.search(query)
-                            } else if folder != nil {
-                                EmptyResults(symbol: "folder", title: L10n.text("No Favorites in This Folder"),
-                                             message: L10n.text("Add favorites to this folder from their menus."))
+                        if let playlist {
+                            // A playlist shows only its own entries, in their order, favorites or not.
+                            VideoPlaylistSection(playlist: playlist, rename: renamePlaylist(playlist)) { filterKind = "" }
+                        } else {
+                            if shelf.isEmpty && movies.isEmpty {
+                                if !query.isEmpty {
+                                    EmptyResults.search(query)
+                                } else if folder != nil {
+                                    EmptyResults(symbol: "folder", title: L10n.text("No Favorites in This Folder"),
+                                                 message: L10n.text("Add favorites to this folder from their menus."))
+                                }
                             }
+                            if shows(.live, in: shelf) { liveSection(shelf) }
+                            if shows(.video, in: shelf) { filmSection(shelf) }
+                            if !movies.isEmpty { movieSection(movies) }
+                            if shows(.episode, in: shelf) { episodeSection(shelf) }
+                            if shows(.music, in: shelf) { musicSection(shelf) }
+                            if shows(.cloud, in: shelf) { cloudSection(shelf) }
                         }
-                        if shows(.live, in: shelf) { liveSection(shelf) }
-                        if shows(.video, in: shelf) { filmSection(shelf) }
-                        if !movies.isEmpty { movieSection(movies) }
-                        if shows(.episode, in: shelf) { episodeSection(shelf) }
-                        if shows(.music, in: shelf) { musicSection(shelf) }
-                        if shows(.cloud, in: shelf) { cloudSection(shelf) }
                     }
                     .pageContainer()
                 }
@@ -871,18 +918,28 @@ struct FavoritesView: View {
         }
         .screenBackdrop()
         .tabTitle(L10n.text("Favorites"))
+        .task(id: sort == .type ? store.favorites.revision : -1) { await findTypes() }
         #if !os(tvOS)
         .toolbar {
-            if !store.visibleFavorites.isEmpty {
+            if selecting {
+                ToolbarItemGroup(placement: .primaryAction) { selectionButtons }
+            } else if !isEmpty {
                 ToolbarItem(placement: .primaryAction) { optionsMenu }
             }
         }
-        .favoriteFolderNaming($naming) { filterKind = Self.folderPrefix + $0 }
+        .safeAreaInset(edge: .bottom, spacing: 0) { if selecting { selectionBar } }
+        .onChange(of: isEmpty) { _, empty in if empty { selected = nil } }
+        .onChange(of: playlist?.id) { _, shown in if shown != nil { selected = nil } }
+        .favoriteFolderNaming($naming) { id, items in
+            // Made for favorites: they go in, and the page stays where it was. An empty one is shown.
+            if items.isEmpty { filterKind = Self.folderPrefix + id } else { finishSelecting() }
+        }
+        .videoPlaylistNaming($playlistNaming) { filterKind = Self.playlistPrefix + $0 }
         #if DEBUG
         // `-qaFavoritesQuery <text>` opens the page with that search typed.
         .onAppear { if let typed = UserDefaults.standard.string(forKey: "qaFavoritesQuery") { query = typed } }
         #endif
-        .environment(\.favoritesShelf, FavoriteShelfActions(newFolder: { naming = .new($0) }))
+        .environment(\.favoritesShelf, FavoriteShelfActions(newFolder: { naming = .new([$0]) }))
         #else
         .environment(\.favoritesShelf, FavoriteShelfActions(newFolder: nil))
         #endif
@@ -892,6 +949,11 @@ struct FavoritesView: View {
     /// Order, poster size and the viewer's folders, in the bar.
     private var optionsMenu: some View {
         Menu {
+            if playlist == nil, !store.visibleFavorites.isEmpty {
+                Button(L10n.text("Select"), menuIcon: "checkmark.circle") { withAnimation(.smooth(duration: 0.25)) { selected = [] } }
+                    .accessibilityIdentifier("favorites.select")
+                Divider()
+            }
             sortPicker
             Picker(L10n.text("Poster Size"), menuIcon: "square.grid.2x2", selection: $posterSize) {
                 Label(L10n.text("Large"), menuIcon: "square.grid.2x2").tag(FavoritePosterSize.large)
@@ -899,9 +961,12 @@ struct FavoritesView: View {
             }
             .pickerStyle(.inline)
             Divider()
-            Button(L10n.text("New Folder…"), menuIcon: "folder.badge.plus") { naming = .new(nil) }
+            Button(L10n.text("New Folder…"), menuIcon: "folder.badge.plus") { naming = .new([]) }
                 .accessibilityIdentifier("favorites.newFolder")
+            Button(L10n.text("New Video Playlist…"), menuIcon: "text.badge.plus") { playlistNaming = .new }
+                .accessibilityIdentifier("favorites.newVideoPlaylist")
             if let folder {
+                FavoriteHomeFolderToggle(folder: folder)
                 Button(L10n.text("Rename Folder…"), menuIcon: "pencil") { naming = .rename(folder) }
                 Button(L10n.text("Delete Folder"), menuIcon: "trash", role: .destructive) {
                     withAnimation(.smooth) { filterKind = ""; store.favorites.deleteFolder(folder.id) }
@@ -913,7 +978,112 @@ struct FavoritesView: View {
         .accessibilityIdentifier("favorites.options")
         .help(L10n.text("View Options"))
     }
+
+    /// The favorites the page shows now, which Select All picks.
+    private var shownFavorites: [FavoriteItem] { shelf().filter { filter == nil || $0.kind == filter } }
+
+    private func finishSelecting() { withAnimation(.smooth(duration: 0.25)) { selected = nil } }
+
+    @ViewBuilder private var selectionButtons: some View {
+        let chosen = selected ?? [], keys = Set(shownFavorites.map(\.key))
+        let everything = !keys.isEmpty && chosen.isSuperset(of: keys)
+        Button(L10n.text(everything ? "Deselect All" : "Select All")) { selected = everything ? chosen.subtracting(keys) : chosen.union(keys) }
+            .accessibilityIdentifier("favorites.selectAll")
+        Button(L10n.text("Done"), action: finishSelecting)
+            .fontWeight(.semibold)
+            .accessibilityIdentifier("favorites.done")
+    }
+
+    /// Add to Folder and Remove, for everything picked, over the page's bottom edge as the Sources page's bar is.
+    private var selectionBar: some View {
+        let favorites = store.favorites
+        let items = store.visibleFavorites.filter { selected?.contains($0.key) == true }
+        return GlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(favorites.folders) { folder in
+                        Button(folder.name, menuIcon: "folder") {
+                            favorites.add(items, toFolder: folder.id)
+                            finishSelecting()
+                        }
+                    }
+                    if !favorites.folders.isEmpty { Divider() }
+                    Button(L10n.text("New Folder…"), menuIcon: "folder.badge.plus") { naming = .new(items) }
+                    if let folder {
+                        Divider()
+                        Button(L10n.text("Remove from “%@”", folder.name), menuIcon: "folder.badge.minus") {
+                            withAnimation(.smooth) { favorites.take(items, outOfFolder: folder.id) }
+                            finishSelecting()
+                        }
+                    }
+                } label: {
+                    Text(L10n.text("Add to Folder")).lineLimit(1).minimumScaleFactor(0.8)
+                }
+                .controlButton()
+                .accessibilityIdentifier("favorites.selected.folder")
+                Button(role: .destructive) { confirmsRemoval = true } label: {
+                    Text(L10n.text("Remove (%lld)", items.count)).lineLimit(1).minimumScaleFactor(0.8).monospacedDigit()
+                        .foregroundStyle(Brand.rose)
+                }
+                .controlButton()
+                .accessibilityIdentifier("favorites.selected.remove")
+                .confirmationDialog(L10n.text("Remove %lld from Favorites?", items.count), isPresented: $confirmsRemoval, titleVisibility: .visible) {
+                    Button(L10n.text("Remove from Favorites"), role: .destructive) {
+                        withAnimation(.smooth) { favorites.remove(items) }
+                        finishSelecting()
+                    }
+                    Button(L10n.text("Cancel"), role: .cancel) {}
+                }
+            }
+            .disabled(items.isEmpty)
+        }
+        .appControlSize(.large)
+        .padding(.horizontal, Layout.gutter).padding(.top, 10).padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
     #endif
+
+    /// By Type for favorites whose pages haven't been opened since types are kept: what their kept TMDB matches say.
+    /// Reads this device only; no source and no server is asked.
+    private func findTypes() async {
+        guard sort == .type else { return }
+        var found: [String: FavoriteType] = [:]
+        for item in store.favorites.items {
+            let video: FavoriteVideo
+            switch item {
+            case .video(let saved): video = saved
+            case .episode(let episode): video = episode.video
+            default: continue
+            }
+            guard !Task.isCancelled else { return }
+            guard let scope = item.watchScope, store.favorites.types[scope] == nil, found[scope] == nil,
+                  let details = await TMDBMatchStore.shared.kept(for: TMDBMatchStore.key(source: video.sourceKey, video: video.videoID))?.details else { continue }
+            found[scope] = FavoriteType(details: details)
+        }
+        if !found.isEmpty { withAnimation(.smooth) { store.favorites.setTypes(found) } }
+    }
+
+    /// A card that can be ticked while the page is selecting.
+    @ViewBuilder private func selectable<Card: View>(_ item: FavoriteItem, onArtwork: Bool = false, inset: CGFloat = 8, @ViewBuilder card: () -> Card) -> some View {
+        #if os(tvOS)
+        card()
+        #else
+        card().modifier(FavoriteSelectable(item: item, selected: $selected, onArtwork: onArtwork, inset: inset))
+        #endif
+    }
+
+    private static func title(_ type: FavoriteType?) -> String {
+        switch type {
+        case .series: L10n.text("TV Series")
+        case .movie: L10n.text("Movies")
+        case .anime: L10n.text("Animation")
+        case .variety: L10n.text("Variety Shows")
+        case .short: L10n.text("Short Dramas")
+        case .documentary: L10n.text("Documentaries")
+        case nil: L10n.text("Other")
+        }
+    }
 
     private var sortPicker: some View {
         Picker(L10n.text("Sort By"), menuIcon: "arrow.up.arrow.down", selection: $sort) {
@@ -921,6 +1091,7 @@ struct FavoritesView: View {
             Label(L10n.text("Name"), menuIcon: "textformat").tag(FavoriteSort.name)
             Label(L10n.text("Recently Watched"), menuIcon: "clock").tag(FavoriteSort.watched)
             Label(L10n.text("By Source"), menuIcon: "square.stack").tag(FavoriteSort.source)
+            Label(L10n.text("By Type"), menuIcon: "film").tag(FavoriteSort.type)
         }
         .pickerStyle(.inline)
     }
@@ -932,7 +1103,7 @@ struct FavoritesView: View {
         #if os(tvOS)
         let shown = true
         #else
-        let shown = store.visibleKinds.count > 1 || !folders.isEmpty
+        let shown = store.visibleKinds.count > 1 || !folders.isEmpty || !store.videoPlaylists.playlists.isEmpty
         #endif
         if shown {
             ChipRow {
@@ -944,7 +1115,7 @@ struct FavoritesView: View {
                         }
                         .controlButton()
                         #endif
-                        Chip(title: L10n.text("All"), selected: filter == nil && folder == nil) { filterKind = "" }
+                        Chip(title: L10n.text("All"), selected: filter == nil && folder == nil && playlist == nil) { filterKind = "" }
                         if store.visibleKinds.count > 1 {
                             ForEach(store.visibleKinds, id: \.self) { kind in
                                 Chip(title: title(kind), selected: filter == kind) { filterKind = kind.rawValue }
@@ -956,8 +1127,11 @@ struct FavoritesView: View {
                                 filterKind = Self.folderPrefix + item.id
                             }
                             .accessibilityIdentifier("favorites.folder.\(item.name)")
-                            #if !os(tvOS)
+                            #if os(tvOS)
+                            .contextMenu { FavoriteHomeFolderToggle(folder: item) }
+                            #else
                             .contextMenu {
+                                FavoriteHomeFolderToggle(folder: item)
                                 Button(L10n.text("Rename Folder…"), menuIcon: "pencil") { naming = .rename(item) }
                                 Button(L10n.text("Delete Folder"), menuIcon: "trash", role: .destructive) {
                                     withAnimation(.smooth) {
@@ -968,11 +1142,27 @@ struct FavoritesView: View {
                             }
                             #endif
                         }
+                        // The viewer's video playlists (#6024), after the folders.
+                        ForEach(store.videoPlaylists.playlists) { item in
+                            Chip(title: item.name, selected: playlist?.id == item.id, symbol: "list.bullet.rectangle") {
+                                filterKind = Self.playlistPrefix + item.id
+                            }
+                            .accessibilityIdentifier("favorites.videoPlaylist.\(item.name)")
+                        }
                     }
                 }.padding(.vertical, 4)
             }
             .tvFocusSection()
         }
+    }
+
+    /// Renaming the playlist, where the page can ask for a name (not Apple TV).
+    private func renamePlaylist(_ playlist: VideoPlaylist) -> (() -> Void)? {
+        #if os(tvOS)
+        return nil
+        #else
+        return { playlistNaming = .rename(playlist) }
+        #endif
     }
 
     private func title(_ kind: FavoriteKind) -> String {
@@ -993,14 +1183,18 @@ struct FavoritesView: View {
         #endif
     }
 
-    /// A kind's favorites as poster cards; ordered by source, each source's under its own name (#4657).
+    /// A kind's favorites as poster cards; ordered by source or type, each one's under its own name (#4657, #7636).
     @ViewBuilder private func posterGrid<Card: View>(_ items: [FavoriteItem], @ViewBuilder card: @escaping (FavoriteItem) -> Card) -> some View {
-        if sort == .source {
+        if sort == .source || sort == .type {
             let pinned = items.filter { store.favorites.isPinned($0) }
-            let groups = FavoriteSourceGroup.make(items.filter { !store.favorites.isPinned($0) })
+            let rest = items.filter { !store.favorites.isPinned($0) }
             VStack(alignment: .leading, spacing: Layout.headerSpacing) {
                 if !pinned.isEmpty { sourceGrid(L10n.text("Pinned"), pinned, card: card) }
-                ForEach(groups) { group in sourceGrid(group.name, group.items, card: card) }
+                if sort == .source {
+                    ForEach(FavoriteSourceGroup.make(rest)) { group in sourceGrid(group.name, group.items, card: card) }
+                } else {
+                    ForEach(FavoriteTypeGroup.make(rest, types: store.favorites.types)) { group in sourceGrid(Self.title(group.type), group.items, card: card) }
+                }
             }
         } else {
             LazyVGrid(columns: posterColumns, spacing: Layout.gridRowSpacing) {
@@ -1037,8 +1231,10 @@ struct FavoritesView: View {
                 ForEach(shelf.filter { $0.kind == .live }) { item in
                     if case .live(let channel) = item {
                         // The other favorite channels are the ones to switch through in the player (#1010).
-                        ChannelCard(channel: channel, showsStatus: true) { store.watchFavorite($0) }
-                            .favoriteMenu(item, name: channel.name, hasMenu: Self.hasOwnMenu)
+                        selectable(item, inset: 22) {
+                            ChannelCard(channel: channel, showsStatus: true) { store.watchFavorite($0) }
+                                .favoriteMenu(item, name: channel.name, hasMenu: Self.hasOwnMenu)
+                        }
                     }
                 }
             }
@@ -1050,7 +1246,7 @@ struct FavoritesView: View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             SectionHeader(title: L10n.text("Films"))
             posterGrid(shelf.filter { $0.kind == .video }) { item in
-                if case .video(let video) = item { FavoriteFilmCard(video: video) }
+                if case .video(let video) = item { selectable(item, onArtwork: true) { FavoriteFilmCard(video: video) } }
             }
         }
         .tvFocusSection()
@@ -1078,7 +1274,7 @@ struct FavoritesView: View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             SectionHeader(title: L10n.text("Saved Episodes"))
             posterGrid(shelf.filter { $0.kind == .episode }) { item in
-                if case .episode(let episode) = item { FavoriteEpisodeCard(episode: episode) }
+                if case .episode(let episode) = item { selectable(item, onArtwork: true) { FavoriteEpisodeCard(episode: episode) } }
             }
         }
         .tvFocusSection()
@@ -1091,7 +1287,7 @@ struct FavoritesView: View {
                 ForEach(shelf.filter { $0.kind == .music }) { item in
                     if case .music(let saved) = item {
                         let track = store.favorites.liked(saved)
-                        HStack(spacing: 10) {
+                        selectable(item) { HStack(spacing: 10) {
                             // Its menu (FavoriteMenuButton) has Pin to Top and the folders here.
                             MusicTrackRow(track: track, showsFavoriteMark: false) { store.music.play(track) }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1100,7 +1296,7 @@ struct FavoritesView: View {
                             FavoriteHeartButton(item: .music(track), name: track.title)
                                 .fixedSize()
                             #endif
-                        }
+                        } }
                     }
                 }
             }
@@ -1113,7 +1309,7 @@ struct FavoritesView: View {
             SectionHeader(title: L10n.text("Cloud Files"))
             LazyVStack(alignment: .leading, spacing: Layout.cardSpacing) {
                 ForEach(shelf.filter { $0.kind == .cloud }) { item in
-                    if case .cloud(let file) = item { FavoriteCloudRow(file: file) }
+                    if case .cloud(let file) = item { selectable(item, inset: 20) { FavoriteCloudRow(file: file) } }
                 }
             }
         }
@@ -1139,7 +1335,7 @@ struct FavoriteVideoOpener<Label: View>: View {
                 .buttonStyle(IgnoreStripDragCardStyle(drag: drag))
         } else {
             Button {
-                if drag?.active != true { store.reportMissingFavoriteSource() }
+                if drag?.active != true { store.searchMissingFavoriteSource(video.videoName) }
             } label: { label }
             .cardButton()
         }
@@ -1249,15 +1445,14 @@ private struct FavoriteEpisodeCard: View {
 
 /// A saved cloud file, using the same panel as a channel card and the file row's label.
 private struct FavoriteCloudRow: View {
-    @Environment(Store.self) private var store
     let file: FavoriteCloudFile
 
     var body: some View {
-        let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
+        let cloud = file.cloudFile
         let driveName = CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey
         HStack(spacing: 10) {
-            Button { store.play(file) } label: {
-                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName, subtitle: driveName)
+            FavoriteCloudOpener(file: file) {
+                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName, subtitle: driveName, chevron: cloud.isFolder)
             }
             .glassRow()
             .favoriteMenu(.cloud(file), name: file.fileName)
@@ -1339,6 +1534,7 @@ struct ChannelLogoArt {
 struct ChannelCard: View {
     @Environment(Store.self) private var store
     @Environment(\.stripDrag) private var drag
+    @Environment(\.selectsFavorites) private var selecting
     let channel: Channel
     /// Whether the card shows if the channel is on the air: the Favorites page does, where a room can be off.
     var showsStatus = false
@@ -1380,6 +1576,7 @@ struct ChannelCard: View {
                     .frame(width: 44, height: 44).contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
+            .opacity(selecting ? 0 : 1)
             .accessibilityLabel(favorite ? L10n.text("Remove %@ from favorites", channel.name) : L10n.text("Add %@ to favorites", channel.name))
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -1411,6 +1608,8 @@ struct LiveSourcesEditor: View {
     private let presented: Bool
     init(presented: Bool) { self.presented = presented }
     @State private var removing: SubscriptionEntry?
+    /// The page this is to `ImportConflictDialog`: a question about a picked file's name shows here only (#1682).
+    @State private var conflictPresenter = UUID()
     /// Groups folded away in the Hide or Show Live TV list, by section id, like Hide or Show Sources (#5568).
     @State private var collapsed = Set<String>()
     #if os(iOS)
@@ -1531,8 +1730,10 @@ struct LiveSourcesEditor: View {
         }
         .confirmationDialog(removeTitle, isPresented: removingShown, titleVisibility: .visible) { removeActions } message: { removeMessage }
         .copyingFileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
-            Task { await store.importSubscriptionFiles(result) }
+            store.importConflicts.start(conflictPresenter) { await store.importSubscriptionFiles(result, presenter: conflictPresenter) }
         }
+        // A picked file named like one already added asks Replace or Keep Both (#1682).
+        .importConflictDialog(presenter: conflictPresenter)
         #if os(iOS)
         .sheet(isPresented: $adding) { AddSubscriptionSheet() }
         #endif

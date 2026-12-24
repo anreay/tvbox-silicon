@@ -50,7 +50,7 @@ struct NovelDetailView: View {
     var body: some View {
         page
             .task(id: book.id) { await load() }
-            .task(id: current.cover) { await loadHeroCover() }
+            .task(id: heroCoverKey) { await loadHeroCover() }
             // What the search found on other sources stays the book's Change Source list, here and in the reader (#6703).
             .onAppear { store.keepAlternatives(alternatives, for: book) }
             // The reader changed the source (#1450): the page follows, so Continue opens the copy the place belongs to.
@@ -89,10 +89,20 @@ struct NovelDetailView: View {
         }
     }
 
+    #if os(tvOS)
+    /// Once more when the details are in, which is when a book is known to have no cover.
+    private var heroCoverKey: String { current.cover + (details == nil ? "" : "|") }
+    #else
+    private var heroCoverKey: String { current.cover }
+    #endif
+
     private func loadHeroCover() async {
-        guard let request = current.coverRequest,
-              let image = await PosterPalette.image(request.url, headers: request.headers),
-              !Task.isCancelled else { return }
+        var found: CGImage?
+        if let request = current.coverRequest { found = await PosterPalette.image(request.url, headers: request.headers) }
+        #if os(tvOS)
+        if found == nil, details != nil, !Task.isCancelled { found = NovelPlainCover.board(for: current.name) }
+        #endif
+        guard let image = found, !Task.isCancelled else { return }
         withAnimation(.easeInOut(duration: 0.4)) { heroCover = image }
     }
 
@@ -416,7 +426,7 @@ struct NovelDetailView: View {
         .background { MangaPageBackground(image: heroCover) }
         .environment(\.colorScheme, .dark)
         .navigationTitle(macPastHero ? ContentText.display(current.name) : "")
-        .artUnderToolbar()
+        .artUnderToolbar(titled: macPastHero)
         .animation(.smooth(duration: 0.3), value: chapters.isEmpty)
     }
 
@@ -471,7 +481,7 @@ struct NovelDetailView: View {
                 .padding(.horizontal, 80).padding(.bottom, 20)
                 .frame(maxWidth: .infinity, minHeight: 800, alignment: .bottomLeading)
                 // Up past the screen's top edge; its foot ends black, as the page under it.
-                .background { NovelHeroBackdrop(image: heroCover).padding(.top, -300).padding(.horizontal, -100) }
+                .background { NovelHeroBackdrop(image: heroCover, above: 240).padding(.top, -300).padding(.horizontal, -100) }
                 .foregroundStyle(.white)
                 VStack(alignment: .leading, spacing: 20) {
                     status
@@ -495,26 +505,32 @@ struct NovelDetailView: View {
         let shelved = entry != nil
         return VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 20) {
-                Button(action: readOn) { Label(readTitle, systemImage: readSymbol).lineLimit(1).padding(.horizontal, 10) }
+                Button(action: readOn) {
+                    SteadyLabel(title: readTitle, symbol: readSymbol, options: [(readTitle, readSymbol), (L10n.text("Continue"), readSymbol)]).padding(.horizontal, 10)
+                }
                     .controlButton(prominent: true)
                     .disabled(chapters.isEmpty)
                     .accessibilityIdentifier("novel.read")
                 Button { toggleShelf() } label: {
-                    Label(shelved ? L10n.text("On Bookshelf") : L10n.text("Add to Bookshelf"), systemImage: shelved ? "books.vertical.fill" : "plus").lineLimit(1)
+                    SteadyLabel(title: shelved ? L10n.text("On Bookshelf") : L10n.text("Add to Bookshelf"), symbol: shelved ? "books.vertical.fill" : "plus",
+                                options: [(L10n.text("On Bookshelf"), "books.vertical.fill"), (L10n.text("Add to Bookshelf"), "plus")])
                 }
                 .controlButton()
-                if entry?.started == true, !chapters.isEmpty {
-                    Button { read(at: readable.first?.index ?? 0, position: 0) } label: { Label(L10n.text("Start Over"), systemImage: "arrow.counterclockwise") }
-                        .controlButton()
-                }
                 RouteLink { NovelSourcePicker(book: current, alternatives: alternatives) { switchTo($0) } } label: {
                     Label(store.name(of: book.sourceKey), systemImage: "arrow.left.arrow.right").lineLimit(1)
                 }
                 .controlButton()
                 .accessibilityHint(L10n.text("Change Source"))
                 .accessibilityIdentifier("novel.source")
+                // Last: it comes and goes with the reading place, and must not move the others.
+                if entry?.started == true, !chapters.isEmpty {
+                    Button { read(at: readable.first?.index ?? 0, position: 0) } label: { Label(L10n.text("Start Over"), systemImage: "arrow.counterclockwise") }
+                        .controlButton()
+                }
             }
-            if let progressText { Text(progressText).font(.caption).opacity(0.6).lineLimit(1).padding(.leading, 8) }
+            // Its line is kept when there is no place yet, so the buttons above stay where they are.
+            Text(progressText ?? " ").font(.system(size: 25)).opacity(0.7).lineLimit(1).padding(.leading, 8)
+                .accessibilityHidden(progressText == nil)
         }
         .tvFocusSection()
     }
@@ -621,28 +637,111 @@ struct NovelSourcePicker: View {
     private var all: [NovelBook] {
         var seen = Set<String>()
         let unique = ([book] + alternatives + found).filter { seen.insert($0.sourceKey).inserted }
-        guard !query.isEmpty else { return unique }
-        // The rows show the source's name and the book's author, so match what is on screen as well as
-        // the book's title from that source.
-        return unique.filter { other in
-            store.name(of: other.sourceKey).localizedCaseInsensitiveContains(query)
-                || other.name.localizedCaseInsensitiveContains(query)
-                || other.author.localizedCaseInsensitiveContains(query)
+        let matched: [NovelBook]
+        if query.isEmpty {
+            matched = unique
+        } else {
+            // The rows show the source's name and the book's author, so match what is on screen as well as
+            // the book's title from that source.
+            matched = unique.filter { other in
+                store.name(of: other.sourceKey).localizedCaseInsensitiveContains(query)
+                    || other.name.localizedCaseInsensitiveContains(query)
+                    || other.author.localizedCaseInsensitiveContains(query)
+            }
         }
+        // The book's pinned sources lead, in pin order (#4600). Filtering and sorting happen on copies, so the
+        // current, alternatives and found lists keep their own order for picking.
+        return store.sourcePins.ordered(matched, for: book)
     }
 
     var body: some View {
+        #if os(tvOS)
+        tvBody
+        #else
+        listBody
+        #endif
+    }
+
+    #if os(tvOS)
+    /// Apple TV: a Settings page, the book on the left and its sources as rows on the right, each with its newest chapter
+    /// under its name and a tick on the one being read. The phone's list, centred under the search keyboard, was a
+    /// narrow column of small print.
+    private var tvBody: some View {
+        TVSettingsListPage(symbol: "arrow.left.arrow.right", title: L10n.text("Change Source"), subtitle: ContentText.display(book.name)) {
+            TVSettingsSection {
+                TVSettingsField(title: L10n.text("Search Sources"), text: $query, prose: true, emptyValue: L10n.text("All Sources"))
+            }
+            TVSettingsSection {
+                TVSettingsColumns {
+                    ForEach(all) { other in
+                        let current = other.sourceKey == book.sourceKey
+                        let pinned = store.sourcePins.isPinned(other.sourceKey, for: book)
+                        Button {
+                            pick(other)
+                            dismiss()
+                        } label: {
+                            TVSettingsRowLabel(title: store.name(of: other.sourceKey),
+                                               detail: other.lastChapter.isEmpty ? nil : L10n.text("Latest: %@", other.lastChapter),
+                                               value: current ? "✓" : nil) {
+                                if pinned { Image(systemName: "pin.fill").font(.system(size: 22)) }
+                            }
+                        }
+                        .glassRow()
+                        .accessibilityAddTraits(current ? .isSelected : [])
+                        .contextMenu {
+                            Button { store.sourcePins.toggle(other.sourceKey, for: book) } label: {
+                                Label(L10n.text(pinned ? "Unpin" : "Pin to Top"), systemImage: pinned ? "pin.slash" : "pin")
+                            }
+                        }
+                    }
+                }
+                if all.isEmpty && !query.isEmpty {
+                    TVSettingsRowLabel(title: L10n.text("No Matching Sources")).foregroundStyle(.secondary).padding(.horizontal, 28)
+                }
+            }
+            // One row in one place: while the search runs it counts the sources asked, then offers to search again.
+            TVSettingsSection {
+                TVSettingsAction(title: searching ? L10n.text("Searched %lld of %lld sources", searched, store.searchable.count) : L10n.text("Search All Sources"),
+                                 busy: searching) { Task { await search(refresh: true) } }
+                    .disabled(searching)
+                    .accessibilityIdentifier("novel.source.search")
+            }
+        }
+        .task { if alternatives.count <= 1 { await search() } }
+    }
+    #endif
+
+    private var listBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
                 ForEach(all) { other in
-                    Button {
-                        pick(other)
-                        dismiss()
-                    } label: {
-                        NovelRow(symbol: other.sourceKey == book.sourceKey ? "checkmark.circle.fill" : "circle", title: store.name(of: other.sourceKey),
-                                 detail: other.author, note: other.lastChapter.isEmpty ? nil : L10n.text("Latest: %@", other.lastChapter))
+                    let pinned = store.sourcePins.isPinned(other.sourceKey, for: book)
+                    HStack(spacing: 6) {
+                        Button {
+                            pick(other)
+                            dismiss()
+                        } label: {
+                            NovelRow(symbol: other.sourceKey == book.sourceKey ? "checkmark.circle.fill" : "circle", title: store.name(of: other.sourceKey),
+                                     detail: other.author, note: other.lastChapter.isEmpty ? nil : L10n.text("Latest: %@", other.lastChapter))
+                        }
+                        .novelRowButton()
+                        // Pinned sources stay at the top of this book's list (#4600); its own button leaves the row
+                        // free to open the source as before.
+                        Button {
+                            store.sourcePins.toggle(other.sourceKey, for: book)
+                        } label: {
+                            Image(systemName: pinned ? "pin.fill" : "pin")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(pinned ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.secondary))
+                                .frame(width: 36, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.text(pinned ? "Unpin" : "Pin to Top"))
+                        .accessibilityLabel(L10n.text(pinned ? "Unpin" : "Pin to Top"))
+                        .accessibilityAddTraits(pinned ? .isSelected : [])
+                        .accessibilityIdentifier("novel.source.pin." + other.sourceKey)
                     }
-                    .novelRowButton()
                 }
                 if all.isEmpty && !query.isEmpty {
                     Text(L10n.text("No Matching Sources")).foregroundStyle(.secondary)
@@ -700,6 +799,8 @@ enum NovelBookNameMatch {
 /// trailing corner fading into the blur, darker toward the text at the leading edge and the foot.
 struct NovelHeroBackdrop: View {
     let image: CGImage?
+    /// How much of the backdrop lies above the screen (Apple TV): the cover starts under it, so its top shows.
+    var above: CGFloat = 0
     var body: some View {
         // Black at exactly the hero's size, the pictures over it: a filled picture as the base grew the backdrop past
         // the hero (a background is centred on its view), over the chapters below.
@@ -716,7 +817,7 @@ struct NovelHeroBackdrop: View {
                     GeometryReader { proxy in
                         // Its own size, so the fades run across the picture and not a wider box around it.
                         let aspect = CGFloat(image.width) / CGFloat(max(1, image.height))
-                        let height = min(proxy.size.height * 0.9, proxy.size.width * 0.5 / aspect)
+                        let height = min((proxy.size.height - above) * (above > 0 ? 1 : 0.9), proxy.size.width * 0.5 / aspect)
                         Image(decorative: image, scale: 1).resizable()
                             .frame(width: height * aspect, height: height)
                             .mask {
@@ -727,6 +828,7 @@ struct NovelHeroBackdrop: View {
                                 LinearGradient(stops: [.init(color: .black, location: 0.55), .init(color: .clear, location: 1)],
                                                startPoint: .top, endPoint: .bottom)
                             }
+                            .padding(.top, above)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     }
                     .transition(.opacity)

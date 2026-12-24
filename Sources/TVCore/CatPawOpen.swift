@@ -66,14 +66,19 @@ public enum CatPawOpen {
     /// Watching couldn't open the episode again until the app quit (#2135). Started again, the bundle forgets them: the
     /// episode's next open gets a fresh link.
     static func forgetLinks(behind url: URL) async {
+        if await restart(behind: url, olderThan: staleLinksAfter) { Diagnostics.shared.record(.warning, "player", "catpaw drive refused the bundle's link; bundle started again to forget its saved links") }
+    }
+
+    /// Ends the bundle that serves `url`, a page or a media address of its own, when it has run for `age` or longer; its
+    /// next call starts it again. True when it was ended.
+    @discardableResult public static func restart(behind url: URL, olderThan age: TimeInterval = 0) async -> Bool {
         #if os(macOS)
-        let restarted = await LocalJarHost.shared.restartCatPawOpen(behind: url, olderThan: staleLinksAfter)
+        await LocalJarHost.shared.restartCatPawOpen(behind: url, olderThan: age)
         #elseif os(iOS) || os(tvOS)
-        let restarted = await EmbeddedNodeHost.shared.restart(behind: url, olderThan: staleLinksAfter)
+        await EmbeddedNodeHost.shared.restart(behind: url, olderThan: age)
         #else
-        let restarted = false
+        false
         #endif
-        if restarted { Diagnostics.shared.record(.warning, "player", "catpaw drive refused the bundle's link; bundle started again to forget its saved links") }
     }
 
     /// A drive link in place of an expired one, for a stream the app fetches itself (`directMedia`). The bundle's proxy
@@ -135,14 +140,15 @@ public enum CatPawOpen {
         return (data.prefix(16), length)
     }
 
-    /// A bundle's media proxy stream at the port the bundle listens on now, after iOS took back the suspended app's
-    /// sockets (`EmbeddedNodeHost.relocate`, #485); nil when it hasn't moved. The Mac's Node is never suspended.
-    public static func relocated(_ source: CloudStreams.Source) async -> CloudStreams.Source? {
+    /// A bundle's media proxy address at the port the bundle listens on now, after iOS took back the suspended app's
+    /// sockets (`EmbeddedNodeHost.relocate`, #485); any other address, or one that hasn't moved, as it is. The Mac's
+    /// Node is never suspended.
+    public static func recoverProxy(_ url: URL) async -> URL {
         #if os(iOS) || os(tvOS)
-        guard let url = await EmbeddedNodeHost.shared.relocate(source.url) else { return nil }
-        return CloudStreams.Source(url: url, headers: source.headers, length: source.length, name: source.name)
+        guard isMediaProxy(url) else { return url }
+        return await EmbeddedNodeHost.shared.relocate(url) ?? url
         #else
-        return nil
+        return url
         #endif
     }
 

@@ -56,6 +56,10 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     public var comicHistory: [MangaLibrary.Progress] = []
     /// Danmaku servers asked in order, addresses only: one with a private token in its path is left out.
     public var danmakuServers: [String] = []
+    /// The names given to those servers (#5546), by address; none for a server left out of `danmakuServers`. Nil in a
+    /// backup from before servers could be named, which then leaves this device's names as they are, even on Replace;
+    /// an empty dictionary is a backup made with them cleared, which Replace clears here too.
+    public var danmakuServerNames: [String: String]?
     /// The subtitle sources: the app's own by key with their switch, and added ones with their script, so one added
     /// from a file restores too. Their keys stay in the Keychain and are entered again. Nil in a backup from before
     /// they were kept (#6073), which then leaves this device's sources as they are, even on Replace.
@@ -72,7 +76,7 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case format, version, created, device, appVersion, profiles, settings, servers, musicSources, musicExtensions, bookLists,
              bookSwitches, comicRepositories, comicSources, livePluginSources, livePlugins, bookShelf, comicFavorites, comicHistory,
-             danmakuServers, subtitleSources, settingsKeys, parts
+             danmakuServers, danmakuServerNames, subtitleSources, settingsKeys, parts
     }
 
     /// Every field may be missing (an older document) and every list item may be unreadable (a newer build's): what can be
@@ -100,6 +104,7 @@ public struct BackupDocument: Codable, Sendable, Equatable {
         comicFavorites = c.lossy(.comicFavorites)
         comicHistory = c.lossy(.comicHistory)
         danmakuServers = c.lossy(.danmakuServers)
+        danmakuServerNames = c.contains(.danmakuServerNames) ? c.lossyMap(.danmakuServerNames) : nil
         subtitleSources = c.contains(.subtitleSources) ? c.lossy(.subtitleSources) : nil
         settingsKeys = c.contains(.settingsKeys) ? c.lossy(.settingsKeys) : nil
         parts = c.contains(.parts) ? c.lossy(.parts) : nil
@@ -126,7 +131,7 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     public var summary: BackupSummary {
         BackupSummary(profiles: profiles.count,
                       subscriptions: profiles.reduce(0) { $0 + $1.subscriptions.count },
-                      favorites: profiles.reduce(0) { $0 + $1.favorites.count + $1.musicCollections.count + $1.playlists.count },
+                      favorites: profiles.reduce(0) { $0 + $1.favorites.count + $1.musicCollections.count + $1.playlists.count + ($1.videoPlaylists?.count ?? 0) },
                       history: profiles.reduce(0) { $0 + $1.history.count },
                       followed: profiles.reduce(0) { $0 + $1.followedShows.count + $1.followedTitles.count },
                       sources: musicSources.count + musicExtensions.count + bookLists.count + comicSourceCount
@@ -168,11 +173,16 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
     /// Liked artists (#5389); nil in a backup from before they were kept, which then leaves this device's as they are.
     public var musicArtists: [MusicLikedArtist]?
     public var playlists: [MusicPlaylist] = []
+    /// Video playlists (#6024); nil in a backup from before them, which then leaves this device's as they are.
+    public var videoPlaylists: [VideoPlaylist]?
     public var history: [PlaybackHistoryEntry] = []
     public var followedShows: [FollowedShow] = []
     public var followedTitles: [FollowedTitle] = []
     public var pinnedSources: [String] = []
     public var hiddenSources: [String] = []
+    /// Sources whose titles are kept out of Playback History only (`HiddenHistorySources`, #4497); nil in a backup from
+    /// before they were kept, which then leaves this device's as they are, even on Replace.
+    public var hiddenHistorySources: [String]?
     /// Global Search's own sources (`SearchSources`): the rule's raw value and its list.
     public var searchSourcesMode = SearchSources.Mode.except.rawValue
     public var searchSources: [String] = []
@@ -206,8 +216,8 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
     public init(id: String, name: String) { self.id = id; self.name = name }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, subscriptions, importedFiles, favorites, ownSongs, favoritesOrder, favoriteFolders, favoritePins, musicCollections, musicArtists, playlists, history, followedShows, followedTitles,
-             pinnedSources, hiddenSources, searchSourcesMode, searchSources, hiddenLiveSources, sourceOrder, sourceOrderOn, watchNowRows,
+        case id, name, subscriptions, importedFiles, favorites, ownSongs, favoritesOrder, favoriteFolders, favoritePins, musicCollections, musicArtists, playlists, videoPlaylists, history, followedShows, followedTitles,
+             pinnedSources, hiddenSources, hiddenHistorySources, searchSourcesMode, searchSources, hiddenLiveSources, sourceOrder, sourceOrderOn, watchNowRows,
              watchNowHidden, sourceGroups, sourceAliases, pinnedTabs, tabOrder, hiddenTabs, settings, settingsKeys, comics
     }
 
@@ -225,17 +235,19 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
         musicCollections = c.lossy(.musicCollections)
         musicArtists = c.contains(.musicArtists) ? c.lossy(.musicArtists) : nil
         playlists = c.lossy(.playlists)
+        videoPlaylists = c.contains(.videoPlaylists) ? c.lossy(.videoPlaylists) : nil
         history = c.lossy(.history)
         followedShows = c.lossy(.followedShows)
         followedTitles = c.lossy(.followedTitles)
         pinnedSources = c.lossy(.pinnedSources)
         hiddenSources = c.lossy(.hiddenSources)
+        hiddenHistorySources = c.contains(.hiddenHistorySources) ? c.lossy(.hiddenHistorySources) : nil
         searchSourcesMode = c.value(.searchSourcesMode, SearchSources.Mode.except.rawValue)
         searchSources = c.lossy(.searchSources)
         hiddenLiveSources = c.lossy(.hiddenLiveSources)
         sourceOrder = c.lossy(.sourceOrder)
         sourceOrderOn = c.value(.sourceOrderOn, false)
-        watchNowRows = c.lossy(.watchNowRows)
+        watchNowRows = WatchNowLayout.normalized(c.lossy(.watchNowRows))
         watchNowHidden = c.contains(.watchNowHidden) ? c.lossy(.watchNowHidden) : nil
         sourceGroups = c.contains(.sourceGroups) ? c.lossy(.sourceGroups) : nil
         sourceAliases = c.contains(.sourceAliases) ? c.lossyMap(.sourceAliases) : nil

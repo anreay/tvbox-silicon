@@ -1,6 +1,21 @@
 import SwiftUI
 import TVCore
 
+#if !os(tvOS)
+/// One tap from Watch Now to the existing followed-series calendar (#7166). The classic and cover-led pages share it,
+/// so changing an iPad's window width or loading the first subscription never hides the shortcut.
+struct WatchNowFollowingLink: View {
+    var body: some View {
+        RouteLink { DiscoverFollowingView() } label: {
+            MenuIcon.toolbarImage("calendar").foregroundStyle(.primary)
+        }
+        .help(L10n.text("Following Calendar"))
+        .accessibilityLabel(L10n.text("Following Calendar"))
+        .accessibilityIdentifier("home.followingCalendar")
+    }
+}
+#endif
+
 struct HomeView: View {
     @Environment(Store.self) private var store
     private var openSection = SectionOpener()
@@ -22,7 +37,7 @@ struct HomeView: View {
                 .historyDetailsDestination()
                 // The tab sidebar already names this page; a second heading just repeats it.
                 .toolbar(.hidden, for: .navigationBar)
-                .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                .overlay { if shownSections.isEmpty && noAddedRows { allHidden } }
         } else {
             classic
         }
@@ -31,7 +46,7 @@ struct HomeView: View {
         if let config = store.subscription, settled, sizeClass == .compact {
             WatchNowPhonePage(config: config, sections: shownSections)
                 .historyDetailsDestination()
-                .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                .overlay { if shownSections.isEmpty && noAddedRows { allHidden } }
                 // A liked song in Favorites plays from here (#1596): before iOS 26.1 there is no tab bar accessory, so
                 // without the strip the tap showed nothing at all, not even a song that failed. Empty from 26.1.
                 .musicPlayerInset()
@@ -42,7 +57,7 @@ struct HomeView: View {
         if let config = store.subscription, settled {
             WatchNowPhonePage(config: config, sections: shownSections)
                 .historyDetailsDestination()
-                .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                .overlay { if shownSections.isEmpty && noAddedRows { allHidden } }
         } else {
             classic
         }
@@ -53,6 +68,10 @@ struct HomeView: View {
     private var shownSections: Set<HomeSection> {
         let layout = store.watchNowLayout
         return Set(HomeSection.allCases.filter { layout.shows($0.rawValue) })
+    }
+    private var noAddedRows: Bool {
+        guard let config = store.subscription else { return true }
+        return store.watchNowRows(config, shown: []).isEmpty
     }
     private var showsContinueWatching: Bool { store.watchNowLayout.shows(HomeSection.continueWatching.rawValue) }
     private var showsPinnedSources: Bool { store.watchNowLayout.shows(HomeSection.pinnedSources.rawValue) }
@@ -82,6 +101,7 @@ struct HomeView: View {
             }
         }
         .screenBackdrop()
+        .festivalCelebration()
         .historyDetailsDestination()
         .task {
             // Yield so this navigation paints the placeholders before the source row and posters are laid out.
@@ -106,6 +126,17 @@ struct HomeView: View {
         // The classic page's Edit Watch Now sits at its foot too; the same top-right entry as the phone page
         // and Discover, so hiding sections never strands the way back (#7378, #7877).
         .toolbar {
+            // Quick search from Watch Now (#2830), as on the phone page: Global Search streams results
+            // in source by source with progress while the rest keep searching.
+            ToolbarItem(placement: .primaryAction) {
+                Button { store.openSearch(from: .home) } label: { MenuIcon.toolbarImage("magnifyingglass").foregroundStyle(.primary) }
+                    .help(L10n.text("Search"))
+                    .accessibilityLabel(L10n.text("Search"))
+                    .accessibilityIdentifier("home.search")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                WatchNowFollowingLink()
+            }
             ToolbarItem(placement: .primaryAction) {
                 RouteLink { WatchNowEditor() } label: { MenuIcon.editWatchNow.foregroundStyle(.primary) }
                     .accessibilityLabel(L10n.text("Edit Watch Now"))
@@ -127,15 +158,20 @@ struct HomeView: View {
     @ViewBuilder private var sections: some View {
         VStack(alignment: .leading, spacing: Layout.sectionSpacing) {
             if let config = store.subscription {
+                #if !os(tvOS)
+                // A holiday's greeting and picks lead the rows while it lasts (inside this page's own margins).
+                FestivalShelf(gutter: 0)
+                #endif
                 // In the viewer's order, with the sources they added (#3808).
                 ForEach(store.watchNowRows(config, shown: shownSections)) { row in
                     switch row {
                     case .section(let section): classicSection(section, config)
                     case .source(let site): WatchNowClassicSourceRow(site: site, config: config)
+                    case .custom(let site, let custom): WatchNowCustomRow(site: site, custom: custom, config: config, classic: true)
                     }
                 }
                 if !(showsContinueWatching || showsPinnedSources || showsRecommendations || showsFavorites || showsLiveTV),
-                   store.watchNowLayout.sourceRows.isEmpty { allHidden }
+                   noAddedRows { allHidden }
                 WatchNowEditButton()
             } else {
                 if showsContinueWatching, !store.continueWatching.isEmpty { continueWatching(store.continueWatching) }
@@ -159,6 +195,15 @@ struct HomeView: View {
         }
     }
 
+    /// The iPad's grid shows Bilibili's videos as 16:9 tiles. Only the viewer's saved pick is read: this is the first frame.
+    private var expectsVideoTiles: Bool {
+        #if os(iOS)
+        sizeClass != .compact && Profiles.shared.currentDefaults.string(forKey: RecommendationSource.key) == Bilibili.siteKey
+        #else
+        false
+        #endif
+    }
+
     private func placeholders(_ config: Subscription) -> some View {
         VStack(alignment: .leading, spacing: Layout.sectionSpacing) {
             if showsContinueWatching, !store.continueWatching.isEmpty {
@@ -170,7 +215,7 @@ struct HomeView: View {
             if showsRecommendations {
                 VStack(alignment: .leading, spacing: 16) {
                     ChipSkeletonRow()
-                    PosterSkeletonGrid()
+                    PosterSkeletonGrid(landscape: expectsVideoTiles)
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.text("Loading…"))
@@ -335,7 +380,7 @@ struct HomeView: View {
                 .buttonStyle(.plain).frame(width: 44, height: 44)
                 .accessibilityIdentifier("home.continueWatching.clearHistory")
                 .historyDeleteConfirmation(isPresented: $confirmsClearHistory) {
-                    store.playbackHistory.remove(Set(store.visibleHistory.map(\.id)))
+                    store.removeHistory(Set(store.visibleHistory.map(\.id)))
                 }
             }
             ChipRow {
@@ -350,7 +395,7 @@ struct HomeView: View {
 
     private var favorites: some View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
-            SectionHeader(title: L10n.text("Favorites")) { openSection(.favorites) }
+            SectionHeader(title: store.homeFavoritesTitle) { openSection(.favorites) }
             ChipRow {
                 HStack(spacing: Layout.cardSpacing) {
                     ForEach(Array(store.homeFavorites.prefix(12))) { item in
@@ -425,7 +470,7 @@ private struct HomeFavoriteCard: View {
                     .tileButton()
                     .contextMenu { FavoriteMenuButton(item: item, name: video.videoName) }
             } else {
-                tvButton(name: video.videoName) { store.reportMissingFavoriteSource() } label: { label }
+                tvButton(name: video.videoName) { store.searchMissingFavoriteSource(video.videoName) } label: { label }
             }
         case .episode(let episode):
             tvButton(name: episode.video.videoName) { store.play(episode) } label: {
@@ -437,11 +482,15 @@ private struct HomeFavoriteCard: View {
                 media(MusicArtwork(url: track.artwork, size: Self.thumb), title: track.title, subtitle: track.artistLine)
             }
         case .cloud(let file):
-            let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
-            tvButton(name: file.fileName) { store.play(file) } label: {
-                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName,
-                             subtitle: CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey)
+            let cloud = file.cloudFile
+            FavoriteCloudOpener(file: file) {
+                FavoriteTile {
+                    FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName,
+                                 subtitle: CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey, chevron: cloud.isFolder)
+                }
             }
+            .tileButton()
+            .contextMenu { FavoriteMenuButton(item: item, name: file.fileName) }
         }
     }
 
@@ -515,13 +564,11 @@ private struct HomeFavoriteCard: View {
     }
 
     private func cloudCard(_ file: FavoriteCloudFile) -> some View {
-        let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
+        let cloud = file.cloudFile
         let driveName = CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey
         return HStack(spacing: 10) {
-            Button {
-                if drag?.active != true { store.play(file) }
-            } label: {
-                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName, subtitle: driveName)
+            FavoriteCloudOpener(file: file) {
+                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName, subtitle: driveName, chevron: cloud.isFolder)
             }
             .rowCardButton()
             FavoriteHeartButton(item: .cloud(file), name: file.fileName)

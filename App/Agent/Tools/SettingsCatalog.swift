@@ -117,13 +117,14 @@ import TVCore
     }
 
     private static func numbers(_ id: String, _ key: String, _ title: String, page: @escaping () -> String, standard: Double,
-                                choices: @escaping () -> [Double], label: @escaping (Double) -> String = { Self.plain($0) },
+                                choices: @escaping () -> [Double], normalize: @escaping (Double) -> Double = { $0 },
+                                label: @escaping (Double) -> String = { Self.plain($0) },
                                 anchor: String? = nil, keywords: [String] = [],
                                 available: @escaping @MainActor (Store) -> Bool = { _ in true }) -> AgentSetting {
         AgentSetting(id: id, key: key, title: { L10n.text(title) }, titleKey: title, page: page, kind: .choice,
                      choices: { choices().map { AgentSetting.Choice(value: .number($0), label: label($0)) } },
                      keywords: keywords, anchor: anchor, available: available,
-                     read: { _ in .number(UserDefaults.standard.object(forKey: key) as? Double ?? standard) },
+                     read: { _ in .number(normalize(UserDefaults.standard.object(forKey: key) as? Double ?? standard)) },
                      write: { _, value in if let number = value.string.flatMap(Double.init) { UserDefaults.standard.set(number, forKey: key) } })
     }
 
@@ -225,6 +226,14 @@ import TVCore
         list.append(flag("source_text_script", ContentText.key, "Show Source Text in the App's Script", page: general, standard: false,
                          anchor: "contentScript", keywords: ["simplified", "traditional", "script", "简体", "繁体", "繁體", "简繁", "转换"],
                          available: { _ in ContentText.offered }))
+        list.append(flag("detail_description_script", DetailScript.key, "Detail Description Follows the App's Language", page: general, standard: false,
+                         anchor: "detailScript", keywords: ["detail", "description", "synopsis", "overview", "simplified", "traditional", "script", "简介", "详情", "繁简", "转换"],
+                         available: { _ in DetailScript.offered() }))
+        // Wide covers for every source's lists (#4948); Apple TV has no row for it.
+        list.append(texts("cover_shape", CoverShapePreference.key, "Cover Shape", page: general, standard: CoverShapePreference.automatic.rawValue,
+                          choices: { CoverShapePreference.allCases.map { ($0.rawValue, $0.title()) } },
+                          anchor: "coverShape", keywords: ["cover", "covers", "poster", "landscape", "wide", "封面", "封面形状", "横版", "海报"],
+                          available: notTV))
         list.append(flag("media_badges", MediaBadgeSetting.key, "Media Badges", page: general, standard: true, anchor: "mediaBadges",
                          keywords: ["badges", "4k", "hdr", "dolby vision", "atmos", "徽章", "媒体徽章"]))
         // The kinds turned off under it (#8169), as the page's switches keep them: a comma-separated list of kind names.
@@ -257,6 +266,8 @@ import TVCore
         list.append(flag("icloud_sync", CloudSync.enabledKey, "iCloud Sync", page: general, standard: true, anchor: "iCloudSync",
                          keywords: ["sync", "同步"], available: { $0.cloudSync != nil },
                          changed: { store, on in store.cloudSync?.setEnabled(on) }))
+        list.append(flag("check_before_importing", SubscriptionImportCheck.key, "Check Before Importing", page: general, standard: false,
+                         keywords: ["subscription", "sources", "订阅", "片源"], available: notTV))
         list.append(integers("update_subscriptions_on_launch", Store.autoUpdateIntervalKey, "Auto Update Subscriptions", page: general, standard: 0,
                          choices: { SubscriptionAutoUpdate.allCases.map { ($0.rawValue, $0.title) } },
                          keywords: ["subscription", "refresh", "订阅", "更新"], available: { $0.hasRefreshableSources }))
@@ -291,6 +302,11 @@ import TVCore
             kind: .bool, keywords: ["intro", "outro", "opening", "片头", "片尾", "跳过"], anchor: "skipIntroOutro",
             read: { .bool(EpisodeSkipSettings.isAutomatic(defaults: $0.playbackDefaults)) },
             write: { store, value in EpisodeSkipSettings.setAutomatic(AgentArguments.flag(value) ?? false, defaults: store.playbackDefaults) }))
+        #if !os(tvOS)
+        list.append(flag("return_to_page_at_end", PlaybackEndReturn.key, "Return to Video Page at End", page: playback,
+                         standard: PlaybackEndReturn.standard, anchor: "playback.returnsAtEnd",
+                         keywords: ["end", "finish", "return", "detail", "page", "播完", "返回", "详情页"]))
+        #endif
         list.append(flag("online_skip_markers", PlaybackSkipLookup.enabledKey, "Look Up Intro and Outro Times Online", page: playback,
                          standard: false, anchor: "skipIntroOutro", keywords: ["intro", "outro", "片头"]))
         list.append(AgentSetting(
@@ -314,6 +330,10 @@ import TVCore
         list.append(flag("show_network_speed", NetworkSpeedReadout.key, "Show Network Speed", page: playback, standard: false,
                          anchor: AppTools.platform == "macOS" ? "playback.networkSpeed" : "playback",
                          keywords: ["network", "speed", "bitrate", "download", "网速", "码率"]))
+        list.append(flag("network_speed_always", NetworkSpeedReadout.alwaysKey, "Always Show", page: playback,
+                         standard: NetworkSpeedReadout.alwaysStandard,
+                         anchor: AppTools.platform == "macOS" ? "playback.networkSpeedAlways" : "playback",
+                         keywords: ["network", "speed", "always", "hide", "网速", "始终显示", "自动隐藏"]))
         list.append(numbers("buffer_ahead_minutes", BufferAhead.key, "Buffer Ahead", page: playback, standard: 0,
                             choices: { BufferAhead.choices.map(Double.init) }, label: { BufferAhead.label(Int($0)) },
                             anchor: AppTools.platform == "macOS" ? "playback.bufferAhead" : "playback",
@@ -325,11 +345,20 @@ import TVCore
         list.append(flag("live_play_last_channel", LastLiveChannel.resumeKey, "Play Last Channel", page: playback, standard: false,
                          anchor: "playback",
                          keywords: ["live", "last channel", "resume", "直播", "上次频道"]))
+        // The remote's Select on a playing live channel (Apple TV).
+        list.append(flag("live_select_opens_channels", LiveChannelZap.selectKey, "Select Opens the Channel List", page: playback, standard: true,
+                         anchor: "playback", keywords: ["live", "remote", "select", "channel list", "直播", "遥控器", "确认键", "频道列表"],
+                         available: { _ in AppTools.platform == "tvOS" }))
         // Same-named channels of different playlists as one channel with all their lines (#5947).
         list.append(flag("live_merge_playlists", LiveLineIndex.enabledKey, "Merge Channels Across Playlists", page: playback, standard: false,
                          anchor: AppTools.platform == "macOS" ? "playback.liveMergePlaylists" : "playback",
                          keywords: ["live", "merge", "playlists", "lines", "backup", "直播", "合并", "线路", "播放列表", "备用"]))
         #if !os(tvOS)
+        list.append(flag("mini_progress_bar", MiniProgress.key, "Mini Progress Bar", page: playback, standard: false, anchor: "playback",
+                         keywords: ["progress", "bar", "line", "进度条", "迷你"], available: { _ in AppTools.platform != "macOS" }))
+        list.append(flag("skip_settings_button", PlayerButtons.skipKey, "Skip intro / outro", page: playback, standard: false,
+                         anchor: AppTools.platform == "macOS" ? "playback.buttonSkip" : "playback",
+                         keywords: ["intro", "outro", "skip", "button", "片头", "片尾", "按钮"]))
         // The Fine Playback Speed row is on the Mac and iPhone/iPad pages only.
         list.append(flag("fine_playback_speed", PlaybackSpeed.fineControlKey, "Fine Playback Speed", page: playback, standard: false,
                          anchor: "playback",
@@ -341,6 +370,13 @@ import TVCore
                           anchor: AppTools.platform == "macOS" ? "playback.controlsStyle" : "playback",
                           keywords: ["controls", "buttons", "liquid glass", "classic", "控件", "按钮", "液态玻璃", "经典"]))
         #endif
+        #if os(iOS)
+        list.append(flag("audio_button", PlayerButtons.audioKey, "Audio", page: playback, standard: false, anchor: "playback",
+                         keywords: ["audio", "track", "language", "button", "音轨", "音频", "按钮"]))
+        list.append(flag("new_player_controls", NewPlayerControls.key, "New Player Controls (Beta)", page: playback, standard: NewPlayerControls.standard,
+                         anchor: "playback",
+                         keywords: ["new player", "uikit", "beta", "controls", "新播放器", "测试", "控件"]))
+        #endif
         list.append(numbers("subtitle_search_time_limit", SubtitleSearchPolicy.timeLimitKey, "Search Time Limit", page: subtitles,
                             standard: SubtitleSearchPolicy.defaultTimeLimit, choices: { SubtitleSearchPolicy.timeLimits },
                             label: seconds, anchor: "subtitleSources", keywords: ["subtitles", "字幕"]))
@@ -349,12 +385,20 @@ import TVCore
         list.append(flag("skip_ads", AdSkip.key, "Skip Ad Segments", page: playback, standard: true,
                          anchor: AppTools.platform == "macOS" ? "playback.skipAds" : "playback",
                          keywords: ["ads", "advert", "广告"]))
+        #if !os(tvOS) // Apple TV has no check windows (no WebKit).
+        list.append(flag("show_cloudflare_checks", CloudflareCheckWindows.key, "Show Cloudflare Checks", page: playback, standard: true,
+                         anchor: AppTools.platform == "macOS" ? "playback.cloudflareChecks" : "playback",
+                         keywords: ["cloudflare", "captcha", "human check", "popup", "验证", "弹窗"]))
+        #endif
+        list.append(flag("hide_fast_lines", PlaybackLineFilter.hideFastKey, "Hide Fast Lines", page: playback, standard: false,
+                         anchor: AppTools.platform == "macOS" ? "playback.hideFastLines" : "playback",
+                         keywords: ["fast", "line", "lines", "hide", "original", "极速", "线路", "隐藏", "原画"]))
         list.append(flag("keep_controls_visible", PlayerControlsVisibility.key, "Keep Controls Visible", page: controls,
                          standard: false, anchor: AppTools.platform == "macOS" ? "playback.keepControls" : "playback"))
         #if !os(tvOS)
         // The desktop player reads these three as well; Apple TV's transport bar does not.
         list.append(numbers("controls_hide_delay", PlayerControlsHideDelay.key, "Controls Hide After", page: controls,
-                            standard: 0, choices: { [0] + PlayerControlsHideDelay.choices },
+                            standard: 0, choices: { [0] + PlayerControlsHideDelay.choices }, normalize: PlayerControlsHideDelay.normalized,
                             label: { $0 == 0 ? L10n.text("Default") : L10n.text("%g s", $0) },
                             anchor: AppTools.platform == "macOS" ? "playback.controlsHideDelay" : "playback",
                             keywords: ["controls", "hide", "delay", "timer", "控件", "隐藏"]))
@@ -382,6 +426,10 @@ import TVCore
                           }, anchor: "playback", keywords: ["double tap", "seek", "full screen", "双击", "快进", "全屏"]))
         list.append(flag("play_sound_in_background", BackgroundSound.key, "Play Sound in Background", page: controls, standard: false,
                          anchor: "playback", keywords: ["background audio", "后台播放", "音频"]))
+        #if os(iOS)
+        list.append(flag("pause_when_locked", LockPause.key, "Pause When Locked", page: controls, standard: false,
+                         anchor: "playback", keywords: ["lock", "lock screen", "pause", "锁屏", "锁定", "暂停"]))
+        #endif
         list.append(flag("start_muted", PlayerStartMuted.key, "Start Muted", page: playback, standard: false, anchor: "playback",
                          keywords: ["mute", "muted", "silent", "sound off", "静音", "无声", "声音"]))
         // Dolby Vision 7 FEL composed in AetherEngine (Docs/dolby-vision-fel.md); only where the switch is offered.
@@ -406,6 +454,8 @@ import TVCore
                          anchor: "playback", keywords: ["button", "heart", "live", "收藏", "按钮"]))
         list.append(flag("brightness_and_volume", PictureLevel.key, "Brightness and Volume", page: gestures, standard: true,
                          anchor: "playback", keywords: ["swipe", "brightness", "volume", "亮度", "音量"]))
+        list.append(flag("slide_switches_episodes", PictureSlide.episodesKey, "Switch Episodes", page: gestures, standard: false,
+                         anchor: "playback", keywords: ["swipe", "slide", "next episode", "short drama", "上滑", "滑动", "下一集", "短剧"]))
         list.append(flag("scrub_preview_thumbnails", ScrubPreview.thumbnailsKey, "Scrub Preview Thumbnails", page: gestures, standard: true,
                          anchor: "playback", keywords: ["scrub", "preview", "thumbnail", "seek", "预览", "缩略图", "进度"]))
         list.append(texts("full_screen_orientation", FullScreenOrientation.key, "Full Screen Orientation", page: playback,
@@ -413,7 +463,7 @@ import TVCore
                           choices: { FullScreenOrientation.allCases.map { ($0.rawValue, $0.title) } }, anchor: "playback",
                           keywords: ["portrait", "landscape", "rotate", "vertical", "全屏", "方向", "竖屏", "横屏"], available: { _ in phone }))
         list.append(flag("watch_page_full_screen", WatchPage.fullScreenKey, "Start in Full Screen", page: videoPage, standard: false,
-                         anchor: "playback", available: { _ in phone }))
+                         anchor: "playback", available: { _ in phone || WatchPage.playsOnPad }))
         list.append(flag("downloads_portrait_playback", DownloadPortraitPlayback.key, "Portrait Playback for Offline Downloads",
                          page: playback, standard: false, anchor: "playback",
                          keywords: ["download", "offline", "portrait", "vertical", "离线", "缓存", "竖屏"], available: { _ in phone }))
@@ -500,6 +550,15 @@ import TVCore
                   standard: PlaybackTagStyle.Size.standard.rawValue,
                   choices: { PlaybackTagStyle.Size.allCases.map { ($0.rawValue, $0.title) } },
                   keywords: ["tags", "size", "标签", "大小"]),
+            // The glass tile behind each badge (#6480): off draws the pack's pictures alone.
+            AgentSetting(
+                id: "tag_badge_background", key: PlaybackTagStyle.badgeBackgroundKey, title: { L10n.text("Badge Background") },
+                titleKey: "Badge Background", page: tagStyle, kind: .bool,
+                keywords: ["badges", "background", "glass", "transparent", "徽章", "背景", "气泡", "透明"],
+                read: { _ in .bool(PlaybackTagStyle.load().badgeBackground) },
+                write: { _, value in
+                    UserDefaults.standard.set(AgentArguments.flag(value) ?? true, forKey: PlaybackTagStyle.badgeBackgroundKey)
+                }),
         ]
         for kind in PlaybackTagStyle.Kind.allCases {
             tagSettings.append(AgentSetting(
@@ -564,12 +623,12 @@ import TVCore
                                     page: danmaku, standard: true))
         #if os(iOS)
         // On iPhone and iPad these rows are on Settings' Playback and Privacy pages, not its main list.
-        let playbackPage: Set<String> = ["show_danmaku", "online_skip_markers", "show_video_info", "show_video_tags", "skip_ads",
+        let playbackPage: Set<String> = ["return_to_page_at_end", "show_danmaku", "online_skip_markers", "show_video_info", "show_video_tags", "skip_ads",
                                          "picture_in_picture", "keep_controls_visible", "lock_button_side", "touch_and_hold_speed",
-                                         "skip_interval", "double_tap", "brightness_and_volume", "watch_page_auto_play",
+                                         "skip_interval", "double_tap", "brightness_and_volume", "slide_switches_episodes", "watch_page_auto_play",
                                          "watch_page_full_screen", "sharper_picture", "smooth_motion", "sdr_to_hdr",
                                          "play_sound_in_background", "airplay_button", "picture_size_button", "picture_aspect_button", "danmaku_button",
-                                         "subtitles_button", "rotate_button", "save_frame_button"]
+                                         "subtitles_button", "rotate_button", "save_frame_button", "skip_settings_button", "audio_button"]
         let privacyPage: Set<String> = ["send_error_reports", "look_up_titles_on_tmdb", "keep_source_intro"]
         for index in list.indices {
             if playbackPage.contains(list[index].id) { list[index].subpage = { AnyView(PlaybackSettingsView()) } }

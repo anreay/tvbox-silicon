@@ -284,6 +284,26 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     #expect(SubscriptionOrder.moving("jia", onto: "missing", in: displayed) == displayed)
 }
 
+@Test func movingAGroupToAnEndLeavesTheHiddenSlot() {
+    let displayed = ["jia", "bing", "ding"]
+    #expect(SubscriptionOrder.moving("ding", toFront: true, in: displayed) == ["ding", "jia", "bing"])
+    #expect(SubscriptionOrder.moving("jia", toFront: false, in: displayed) == ["bing", "ding", "jia"])
+    #expect(SubscriptionOrder.moving("jia", toFront: true, in: displayed) == displayed)
+    #expect(SubscriptionOrder.moving("ding", toFront: false, in: displayed) == displayed)
+    #expect(SubscriptionOrder.moving("missing", toFront: true, in: displayed) == displayed)
+    // Applied to the full list, the turned-off entry between the shown ones keeps its slot.
+    let entries = [
+        entry("jia", name: "Jia", enabled: true),
+        entry("yi", name: "Yi", enabled: false),
+        entry("bing", name: "Bing", enabled: true),
+        entry("ding", name: "Ding", enabled: true),
+    ]
+    let front = SubscriptionOrder.applying(displayed: SubscriptionOrder.moving("ding", toFront: true, in: displayed), to: entries)
+    #expect(front.map(\.address) == ["ding", "yi", "jia", "bing"])
+    let back = SubscriptionOrder.applying(displayed: SubscriptionOrder.moving("jia", toFront: false, in: displayed), to: entries)
+    #expect(back.map(\.address) == ["bing", "yi", "ding", "jia"])
+}
+
 @Test func draggingAVisibleSubscriptionLeavesTheHiddenSlot() {
     let entries = [
         entry("jia", name: "Jia", enabled: true),
@@ -309,4 +329,25 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     #expect(!site(.object(["type": .string("rect"), "ratio": .number(0.75)])).landscapeCovers)
     #expect(!site(.object(["type": .string("oval"), "ratio": .number(1.5)])).landscapeCovers)
     #expect(!site(.object(["type": .string("list")])).landscapeCovers)
+}
+
+@Test func pickerIdentifiersHideSignedAddresses() {
+    let address = "https://user:password@example.org/sub?token=secret"
+    let group = SourceGroup(kind: .subscription(address), title: "Test", sites: [])
+    let id = SourceLists.accessibilityID(group.id)
+    #expect(id.count == 64 && id.allSatisfy(\.isHexDigit))
+    #expect(id != SourceLists.accessibilityID(address + "2"))
+}
+
+/// The same sweep's other rows (#8314, #8334): a subscription group's id is its address, so no row may
+/// put group.id or an entry's address into an accessibility identifier unhashed.
+@Test func groupRowIdentifiersHashSubscriptionAddresses() throws {
+    let root = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    for file in ["App/SitesView.swift", "App/SourcesLibraryView.swift", "App/SearchSourcesEditor.swift", "App/SettingsView.swift"] {
+        let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+        for line in text.split(separator: "\n") where line.contains("accessibilityIdentifier") {
+            #expect(!line.contains("+ group.id"), "\(file): \(line)")
+            #expect(!line.contains("+ entry.address"), "\(file): \(line)")
+        }
+    }
 }

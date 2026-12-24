@@ -12,6 +12,8 @@ struct TVPlayerEpisodesPanel: View {
     @FocusState private var focus: Focus?
     /// The show's TMDB match, as the details page kept it: the episodes' stills.
     @State private var tmdb = TMDBLookup()
+    /// Settings › Playback: leave the fast lines out of the line picker (#4447).
+    @StoredSetting(PlaybackLineFilter.hideFastKey) private var hideFastLines = false
 
     private enum Focus: Hashable { case line(String), episode(Episode.ID) }
 
@@ -34,18 +36,17 @@ struct TVPlayerEpisodesPanel: View {
                 }
             } else { Color.clear }
         }
-        // A Liquid Glass strip over the picture, as other players show their 选集.
-        .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
-        // The row scrolls under the glass's edges, not past them.
-        .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
+        .tvPlayerStrip()
     }
 
     private func cachedContent(_ allItems: [DownloadItem]) -> some View {
         let current = allItems.first { $0.id == playing.url.host() }
         var seen = Set<String>()
-        let flags = allItems.map(\.source.flag).filter { seen.insert($0).inserted }
-        let flag = selectedFlag.flatMap { flags.contains($0) ? $0 : nil } ?? current?.source.flag ?? flags.first ?? ""
+        let allFlags = allItems.map(\.source.flag).filter { seen.insert($0).inserted }
+        let flags = PlaybackLineFilter.visible(allFlags, hideFast: hideFastLines)
+        let flag = PlaybackLineFilter.preferredFlag(allFlags, current: selectedFlag ?? current?.source.flag, hideFast: hideFastLines) ?? ""
         let items = allItems.filter { $0.source.flag == flag }
+        let target = items.first(where: { $0.id == current?.id }) ?? items.first
         let title = current?.title ?? playing.name
         return VStack(alignment: .leading, spacing: 14) {
             if flags.count > 1 {
@@ -92,9 +93,9 @@ struct TVPlayerEpisodesPanel: View {
                 }
                 .scrollClipDisabled()
                 .focusSection()
-                .onAppear { if let id = current?.id, items.contains(where: { $0.id == id }) { proxy.scrollTo(id, anchor: .center) } }
+                .onAppear { if let id = target?.id { proxy.scrollTo(id, anchor: .center) } }
                 .onChange(of: flag) { _, _ in
-                    if let first = items.first(where: { $0.id == current?.id }) ?? items.first {
+                    if let first = target {
                         proxy.scrollTo(first.id, anchor: .leading)
                     }
                 }
@@ -103,7 +104,7 @@ struct TVPlayerEpisodesPanel: View {
         .padding(.top, 16).padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
-        .defaultFocus($focus, current.map { .episode($0.id) })
+        .defaultFocus($focus, target.map { .episode($0.id) })
         .accessibilityIdentifier("player.episodes.panel")
     }
 
@@ -141,10 +142,12 @@ struct TVPlayerEpisodesPanel: View {
     private func content(_ catalog: PlaybackCatalog) -> some View {
         let episodes = catalog.video.episodes
         var seen = Set<String>()
-        let flags = episodes.map(\.flag).filter { seen.insert($0).inserted }
+        let allFlags = episodes.map(\.flag).filter { seen.insert($0).inserted }
+        let flags = PlaybackLineFilter.visible(allFlags, hideFast: hideFastLines)
         let current = playing.historyContext?.episode(in: episodes)
-        let flag = selectedFlag.flatMap { flags.contains($0) ? $0 : nil } ?? current?.flag ?? flags.first ?? ""
+        let flag = PlaybackLineFilter.preferredFlag(allFlags, current: selectedFlag ?? current?.flag, hideFast: hideFastLines) ?? ""
         let items = episodes.filter { $0.flag == flag }
+        let target = items.first(where: { $0.id == current?.id }) ?? items.first
         let marks = watchMarks(items)
         let titles = Dictionary(items.map {
             ($0.id, EpisodeLabels.displayLabel(catalog.labels[$0.id] ?? EpisodeRow.title($0.name)))
@@ -218,22 +221,44 @@ struct TVPlayerEpisodesPanel: View {
                 }
                 .scrollClipDisabled()
                 .focusSection()
-                .onAppear { if let id = current?.id, items.contains(where: { $0.id == id }) { proxy.scrollTo(id, anchor: .center) } }
+                .onAppear { if let id = target?.id { proxy.scrollTo(id, anchor: .center) } }
                 .onChange(of: flag) { _, _ in
-                    if let first = items.first(where: { $0.id == current?.id }) ?? items.first { proxy.scrollTo(first.id, anchor: .leading) }
+                    if let first = target { proxy.scrollTo(first.id, anchor: .leading) }
                 }
             }
         }
         .padding(.top, 16).padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
-        .defaultFocus($focus, current.map { .episode($0.id) })
+        .defaultFocus($focus, target.map { .episode($0.id) })
         .accessibilityIdentifier("player.episodes.panel")
     }
 }
 
+extension View {
+    /// A tab of the Apple TV player's info panel as one Liquid Glass strip over the picture.
+    func tvPlayerStrip() -> some View { modifier(TVPlayerStrip()) }
+}
+
+private struct TVPlayerStrip: ViewModifier {
+    /// The width the rows are laid out at, never none: AVKit first lays the panel out without a width, and on an Apple TV a
+    /// row that began that way stayed at none, so it showed no tile and jumped from one to the next (#8737). Until the
+    /// panel has its own width, the screen's inside AVKit's margins.
+    @State private var width = UIScreen.main.bounds.width - 160
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        content
+            .frame(width: width)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if $0 > 0 { width = $0 } }
+            .glassSurface(.regular, in: shape)
+            // The row scrolls under the glass's edges, not past them.
+            .clipShape(shape)
+    }
+}
+
 /// A line or an episode: a quiet plate, the chosen one brighter, the focused one white with black text.
-private struct TVEpisodePlateStyle: ButtonStyle {
+struct TVEpisodePlateStyle: ButtonStyle {
     let selected: Bool
     let capsule: Bool
     func makeBody(configuration: Configuration) -> some View { Plate(configuration: configuration, selected: selected, capsule: capsule) }
@@ -275,8 +300,9 @@ struct TVPlayerChannelsPanel: View {
             if let lineup = store.lineup(for: playing) ?? store.replayLineup(for: playing) { content(lineup) } else { Color.clear }
         }
         .environment(store.guide(for: playing))
-        .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
+        // The same strip as the Episodes tab, width seed included: this panel's rows are horizontal
+        // scrollers in the same info panel, exposed to the same first-layout-without-a-width (#8737).
+        .tvPlayerStrip()
     }
 
     private func content(_ lineup: LiveLineup) -> some View {
@@ -370,6 +396,130 @@ struct TVPlayerChannelsPanel: View {
             }
         }
         .padding(.vertical, 20)
+    }
+}
+
+/// The channel list down the left of the playing picture (#8742, #6686, #6594): the groups in one column, the shown
+/// group's channels in the next, opened by the remote's Select on the bare picture or from the transport bar. The info
+/// panel's strip shows four channels at a time; this shows a screenful. Resting on a group shows its channels.
+struct TVLiveChannelList: View {
+    let channel: Channel
+    let close: () -> Void
+    @Environment(Store.self) private var store
+    @State private var chosen: String?
+    @FocusState private var focus: Item?
+
+    private enum Item: Hashable { case group(String), channel(String) }
+
+    private var playing: Channel { store.playing ?? channel }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if let lineup = store.lineup(for: playing) ?? store.replayLineup(for: playing) { columns(lineup) }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(alignment: .leading) {
+            // Dark behind the list, clear over the rest of the picture.
+            LinearGradient(stops: [.init(color: .black.opacity(0.88), location: 0), .init(color: .black.opacity(0.8), location: 0.5),
+                                   .init(color: .clear, location: 0.72)], startPoint: .leading, endPoint: .trailing)
+        }
+        .ignoresSafeArea()
+        .environment(store.guide(for: playing))
+        .environment(\.colorScheme, .dark)
+        .onExitCommand(perform: close)
+    }
+
+    private func columns(_ lineup: LiveLineup) -> some View {
+        let playing = playing
+        var seen = Set<String>()
+        let groups = lineup.channels.map(\.group).filter { seen.insert($0).inserted }
+        let group = chosen.flatMap { groups.contains($0) ? $0 : nil } ?? playing.group
+        let items = groups.count > 1 ? lineup.channels.filter { $0.group == group } : lineup.channels
+        return HStack(spacing: 24) {
+            if groups.count > 1 { groupColumn(groups, shown: group) }
+            channelColumn(items, playing: playing).id(group)
+        }
+        .padding(.leading, 80)
+        // Moving left from a channel goes to its group, not to whichever group is beside it on screen.
+        .onChange(of: focus) { old, new in
+            if case .channel = old, case .group(let value) = new, value != group { focus = .group(group) }
+        }
+        // Passing over the groups doesn't rebuild the channels for each one.
+        .task(id: focus) {
+            guard case .group(let value) = focus, value != group else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            if !Task.isCancelled { chosen = value }
+        }
+    }
+
+    private func groupColumn(_ groups: [String], shown: String) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(groups, id: \.self) { value in
+                        Button { chosen = value } label: {
+                            Text(value.isEmpty ? L10n.text("Ungrouped") : value).lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(TVEpisodePlateStyle(selected: value == shown, capsule: true))
+                        .focused($focus, equals: .group(value))
+                        .id(value)
+                    }
+                }
+                .padding(.horizontal, 24).padding(.vertical, 60)
+            }
+            .scrollIndicators(.hidden)
+            .frame(width: 330)
+            .focusSection()
+            .onAppear { proxy.scrollTo(shown, anchor: .center) }
+        }
+    }
+
+    private func channelColumn(_ items: [Channel], playing: Channel) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    ForEach(items) { item in
+                        let current = item.id == playing.id
+                        Button {
+                            if !current { store.playing = item }
+                            close()
+                        } label: {
+                            HStack(spacing: 18) {
+                                ChannelLogo(channel: item)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name).font(.headline).lineLimit(1)
+                                    NowOnText(channel: item).font(.caption).lineLimit(1).opacity(0.7)
+                                }
+                                Spacer(minLength: 0)
+                                if current { Image(systemName: "speaker.wave.2.fill").font(.caption) }
+                            }
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(TVEpisodePlateStyle(selected: current, capsule: false))
+                        .focused($focus, equals: .channel(item.id))
+                        .id(item.id)
+                        .accessibilityAddTraits(current ? .isSelected : [])
+                        .accessibilityIdentifier("live.list.\(item.name)")
+                    }
+                }
+                .padding(.horizontal, 36).padding(.vertical, 60)
+            }
+            .scrollIndicators(.hidden)
+            .frame(width: 640)
+            .focusSection()
+            .task {
+                // The playing channel, where the list opens and focus starts: scrolled to first, as the lazy stack has to
+                // have built its row before it can take focus.
+                guard items.contains(where: { $0.id == playing.id }) else { return }
+                proxy.scrollTo(playing.id, anchor: .center)
+                guard focus == nil || chosen == nil else { return }
+                try? await Task.sleep(for: .milliseconds(60))
+                focus = .channel(playing.id)
+            }
+        }
     }
 }
 

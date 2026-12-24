@@ -132,6 +132,14 @@ import Testing
     #expect(live == [.playPause])
 }
 
+@Test func castingKeepsDoubleTapsFromRestartingTheLocalPlayer() {
+    for choice in PictureDoubleTap.allCases {
+        let action = choice.effective(canToggleFullScreen: true, playingElsewhere: true)
+        #expect(action == (choice == .fullScreen ? .fullScreen : .off))
+        #expect(choice.effective(canToggleFullScreen: false, playingElsewhere: true) == .off)
+    }
+}
+
 @Test func backgroundSoundTakesThePlaceOfPictureInPictureOnLeaving() {
     let name = "background-sound-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: name)!
@@ -161,4 +169,124 @@ import Testing
     #expect(PictureInPicturePreference.isOn(defaults))
     defaults.set(false, forKey: PictureInPicturePreference.key)
     #expect(!PictureInPicturePreference.isOn(defaults))
+}
+
+@Test func controlsHideDelayChoicesIncludeOneAndAHalfAndFourSeconds() {
+    let choices = PlayerControlsHideDelay.choices
+    #expect(choices == [1, 1.5, 2, 2.5, 3, 4, 5])
+    #expect(choices == choices.sorted())
+    #expect(Set(choices).count == choices.count)
+    #expect(choices.contains(1.5))
+    #expect(choices.contains(4))
+    #expect(!choices.contains(3.5))
+}
+
+@Test func controlsHideDelayReadsAndNormalizesStoredValues() throws {
+    let name = "controls-hide-delay-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+
+    // Unset (or 0): each place keeps its own delay.
+    #expect(PlayerControlsHideDelay.value(fallback: 2.5, defaults) == 2.5)
+    defaults.set(1.5, forKey: PlayerControlsHideDelay.key)
+    #expect(PlayerControlsHideDelay.value(fallback: 2.5, defaults) == 1.5)
+    defaults.set(4.0, forKey: PlayerControlsHideDelay.key)
+    #expect(PlayerControlsHideDelay.value(fallback: 2.5, defaults) == 4)
+    // A 3.5 s value saved before the choice was removed plays and shows as 3 s.
+    defaults.set(3.5, forKey: PlayerControlsHideDelay.key)
+    #expect(PlayerControlsHideDelay.value(fallback: 2.5, defaults) == 3)
+    #expect(PlayerControlsHideDelay.normalized(3.5) == 3)
+    #expect(PlayerControlsHideDelay.normalized(2.5) == 2.5)
+    #expect(PlayerControlsHideDelay.normalized(0) == 0)
+    // Zero or below falls back to the place's own delay.
+    defaults.set(-1.0, forKey: PlayerControlsHideDelay.key)
+    #expect(PlayerControlsHideDelay.value(fallback: 2.5, defaults) == 2.5)
+    // migrate rewrites 3.5 once and leaves other stored values alone.
+    defaults.set(3.5, forKey: PlayerControlsHideDelay.key)
+    PlayerControlsHideDelay.migrate(defaults)
+    #expect(defaults.double(forKey: PlayerControlsHideDelay.key) == 3)
+    PlayerControlsHideDelay.migrate(defaults)
+    #expect(defaults.double(forKey: PlayerControlsHideDelay.key) == 3)
+    // Every choice round-trips unnormalized.
+    for choice in PlayerControlsHideDelay.choices { #expect(PlayerControlsHideDelay.normalized(choice) == choice) }
+}
+
+@Test func slidingUpGoesToTheNextEpisodeAndDownToTheOneBefore() {
+    // Far enough, at any speed; the smallest player asks for 60 points.
+    #expect(PictureSlide.goesBack(moved: -130, velocity: 0, height: 800) == false)
+    #expect(PictureSlide.goesBack(moved: 130, velocity: 0, height: 800) == true)
+    #expect(PictureSlide.goesBack(moved: -100, velocity: -100, height: 800) == nil)
+    #expect(PictureSlide.goesBack(moved: -50, velocity: 0, height: 210) == nil)
+    #expect(PictureSlide.goesBack(moved: -60, velocity: 0, height: 210) == false)
+    // A flick may be short; one flicked back goes nowhere.
+    #expect(PictureSlide.goesBack(moved: -40, velocity: -900, height: 800) == false)
+    #expect(PictureSlide.goesBack(moved: -10, velocity: -900, height: 800) == nil)
+    #expect(PictureSlide.goesBack(moved: -300, velocity: 700, height: 800) == nil)
+    #expect(PictureSlide.goesBack(moved: .nan, velocity: 0, height: 800) == nil)
+}
+
+@Test func theSlideSettingKeepsWhatWasChosenBefore() {
+    #expect(PictureSlide(levels: true, episodes: false) == .levels)
+    #expect(PictureSlide(levels: false, episodes: false) == .off)
+    for slide in PictureSlide.allCases { #expect(PictureSlide(levels: slide.setsLevels, episodes: slide.switchesEpisodes) == slide) }
+}
+
+@Test func skipSettingsEntryOnlyShowsForEnabledEligibleNonLiveVideos() {
+    #expect(PlayerButtons.offersSkipSettings(enabled: true, canSkip: true, isLive: false))
+    #expect(!PlayerButtons.offersSkipSettings(enabled: false, canSkip: true, isLive: false))
+    #expect(!PlayerButtons.offersSkipSettings(enabled: true, canSkip: false, isLive: false))
+    #expect(!PlayerButtons.offersSkipSettings(enabled: true, canSkip: true, isLive: true))
+}
+
+@Test func thePictureAspectPickerIncludesTheNewRatiosAndKeepsTheOldChoices() {
+    #expect(PictureAspect.allCases == [.original, .widescreen, .standard, .fiveFour, .sixteenTen, .eighteenNine])
+    #expect(PictureAspect.original.ratio == nil)
+    #expect(PictureAspect.widescreen.ratio == CGFloat(16.0 / 9.0))
+    #expect(PictureAspect.standard.ratio == CGFloat(4.0 / 3.0))
+    #expect(PictureAspect.fiveFour.ratio == CGFloat(5.0 / 4.0))
+    #expect(PictureAspect.sixteenTen.ratio == CGFloat(16.0 / 10.0))
+    #expect(PictureAspect.eighteenNine.ratio == CGFloat(18.0 / 9.0))
+}
+
+@Test func pictureAspectStoredValuesRoundTripWithoutChangingOldValues() throws {
+    // The raw strings are stored both in the player settings and in a title's remembered picture.
+    #expect(PictureAspect(rawValue: "original") == .original)
+    #expect(PictureAspect(rawValue: "widescreen") == .widescreen)
+    #expect(PictureAspect(rawValue: "standard") == .standard)
+    #expect(PictureAspect(rawValue: "unknown") == nil)
+    for aspect in PictureAspect.allCases {
+        let encoded = try JSONEncoder().encode(aspect)
+        #expect(try JSONDecoder().decode(PictureAspect.self, from: encoded) == aspect)
+    }
+    // A title remembered before the additional choices were introduced still decodes.
+    let old = Data("""
+        {"scope":"old-title","fill":"fit","aspect":"standard"}
+        """.utf8)
+    let entry = try JSONDecoder().decode(TitlePicture.Entry.self, from: old)
+    #expect(entry.aspect == .standard)
+    #expect(entry.fill == .fit)
+    #expect(entry.scope == "old-title")
+}
+
+@Test func titlePicturesWithNewRatiosRemainReadableInOlderBuilds() throws {
+    // Model the old enum and array decoder: an unknown raw value would otherwise fail the entire array.
+    enum OldAspect: String, Codable { case original, widescreen, standard }
+    struct OldEntry: Codable {
+        var scope: String
+        var fill: VideoFill
+        var aspect: OldAspect
+    }
+
+    let entries: [TitlePicture.Entry] = [
+        .init(scope: "old", fill: .fill, aspect: .standard),
+        .init(scope: "new1", fill: .fit, aspect: .fiveFour),
+        .init(scope: "new2", fill: .fit, aspect: .sixteenTen),
+        .init(scope: "new3", fill: .fit, aspect: .eighteenNine)
+    ]
+    let data = try JSONEncoder().encode(entries)
+    #expect(try JSONDecoder().decode([TitlePicture.Entry].self, from: data) == entries)
+    let oldEntries = try JSONDecoder().decode([OldEntry].self, from: data)
+    #expect(oldEntries.map(\.scope) == ["old", "new1", "new2", "new3"])
+    #expect(oldEntries.map(\.aspect) == [.standard, .original, .original, .original])
+    #expect(oldEntries.first?.fill == .fill)
 }

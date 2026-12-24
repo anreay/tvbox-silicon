@@ -12,8 +12,8 @@
 <p align="center">
   <a href="https://yingxia.getmegaportal.com"><b>yingxia.getmegaportal.com</b></a>
   &nbsp;·&nbsp;
-  <a href="https://download.getmegaportal.com/yingxia/1.8.59/Yingxia-1.8.59-macos-arm64.dmg">Download for Mac</a>
-  (<a href="https://download.getmegaportal.com/yingxia/1.8.59/Yingxia-1.8.59-macos-x86_64.dmg">Intel</a>)
+  <a href="https://download.getmegaportal.com/yingxia/1.8.64/Yingxia-1.8.64-macos-arm64.dmg">Download for Mac</a>
+  (<a href="https://download.getmegaportal.com/yingxia/1.8.64/Yingxia-1.8.64-macos-x86_64.dmg">Intel</a>)
   &nbsp;·&nbsp;
   <a href="#-get-it">iPhone, iPad &amp; Apple TV beta</a>
   &nbsp;·&nbsp;
@@ -36,6 +36,8 @@
 ---
 
 Yingxia (映匣) plays your TVBox subscriptions the way an Apple app should: live channels, on-demand catalogs, and one search across every source, all in SwiftUI and AVKit. No ported Android screens, no account.
+
+映匣是为 Apple TV、iPhone、iPad 和 Mac 打造的原生 TVBox 播放器：直播频道、点播片库，以及跨所有片源的一次搜索，全部用 SwiftUI 和 AVKit 实现。没有移植的 Android 界面，也不需要账号。
 
 👉 **See it in action at [yingxia.getmegaportal.com](https://yingxia.getmegaportal.com)**, including the intro film.
 
@@ -74,9 +76,9 @@ Yingxia (映匣) plays your TVBox subscriptions the way an Apple app should: liv
 
 | Platform | How |
 | --- | --- |
-| **Mac** (macOS 15+, Apple silicon or Intel) | ✅ Free download for [Apple silicon](https://download.getmegaportal.com/yingxia/1.8.59/Yingxia-1.8.59-macos-arm64.dmg) or [Intel](https://download.getmegaportal.com/yingxia/1.8.59/Yingxia-1.8.59-macos-x86_64.dmg), signed and notarized. It updates itself. |
-| **iPhone & iPad** (iOS 17+) | 🧪 Public beta on TestFlight: the public link is full, so send `/tf` with your iCloud or Gmail address to [@yingxia_sup_bot](https://t.me/yingxia_sup_bot) for an invitation to Yingxia Beta (100 places open every day at 20:00 UTC+8); Pro members send `/pro` for Yingxia Pro. Or [download the IPA](https://download.getmegaportal.com/yingxia/1.8.59/Yingxia-1.8.59-ios.ipa) and [sideload it](Docs/INSTALL.md#install-on-iphone-or-ipad), or add the [AltStore source](Docs/INSTALL.md#altstore-and-sidestore). |
-| **Apple TV** (tvOS 17+) | 🧪 Public beta: [join on TestFlight](https://testflight.apple.com/join/SSgWEwSr) (TestFlight on Apple TV needs tvOS 18 or later; open the invite on an iPhone or iPad signed in to the same Apple Account, then install from TestFlight on the TV). Or [download the IPA](https://download.getmegaportal.com/yingxia/1.8.59/Yingxia-1.8.59-tvos.ipa) and [sideload it](Docs/INSTALL.md#install-on-apple-tv). |
+| **Mac** (macOS 15+, Apple silicon or Intel) | ✅ Free download for [Apple silicon](https://download.getmegaportal.com/yingxia/1.8.64/Yingxia-1.8.64-macos-arm64.dmg) or [Intel](https://download.getmegaportal.com/yingxia/1.8.64/Yingxia-1.8.64-macos-x86_64.dmg), signed and notarized. It updates itself. |
+| **iPhone & iPad** (iOS 17+) | 🧪 Public beta on TestFlight: the public link is full, so send `/tf` with your iCloud or Gmail address to [@yingxia_sup_bot](https://t.me/yingxia_sup_bot) for an invitation to Yingxia Beta (100 places open every day at 20:00 UTC+8); Pro members send `/pro` for Yingxia Pro. Or [download the IPA](https://download.getmegaportal.com/yingxia/1.8.64/Yingxia-1.8.64-ios.ipa) and [sideload it](Docs/INSTALL.md#install-on-iphone-or-ipad), or add the [AltStore source](Docs/INSTALL.md#altstore-and-sidestore). |
+| **Apple TV** (tvOS 17+) | 🧪 Public beta: [join on TestFlight](https://testflight.apple.com/join/SSgWEwSr) (TestFlight on Apple TV needs tvOS 18 or later; open the invite on an iPhone or iPad signed in to the same Apple Account, then install from TestFlight on the TV). Or [download the IPA](https://download.getmegaportal.com/yingxia/1.8.64/Yingxia-1.8.64-tvos.ipa) and [sideload it](Docs/INSTALL.md#install-on-apple-tv). |
 
 TestFlight is the easiest way: no computer needed, and new builds arrive on their own. TestFlight builds are always numbered 1.7.7 with the release's build number, for example 1.7.7 (31) for 1.7.12. The beta and a sideloaded copy use the same app ID, so keep one or the other. The [install guide](Docs/INSTALL.md) covers sideloading with your own Apple Account (a free one works), keeping the app signed, and fixing common problems.
 

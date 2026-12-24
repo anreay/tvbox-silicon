@@ -1,6 +1,9 @@
 import Foundation
 
 public enum SourceLists {
+    /// Row keys can include signed subscription addresses.
+    public static func accessibilityID(_ key: String) -> String { PluginChecksum.sha256(Data(key.utf8)) }
+
     /// Sources the home row, the home picker, and the More count may use.
     public static func browsable(_ sites: [Site], jarURL: URL?, userHidden: (Site) -> Bool) -> [Site] {
         SourceStrategy.arrange(sites) { !$0.hidden && $0.canBrowse(jarURL: jarURL) && !userHidden($0) }
@@ -229,6 +232,16 @@ public enum SubscriptionOrder {
         next.remove(at: from)
         // After the removal a later target sits at `to - 1`, so inserting at `to` lands after it.
         next.insert(address, at: to)
+        return next
+    }
+
+    /// The displayed addresses after `address` goes to the front (or the back) of them, so a group far
+    /// down a long list reaches an end in one tap instead of a step at a time (#5008, #6648).
+    public static func moving(_ address: String, toFront: Bool, in displayed: [String]) -> [String] {
+        guard let from = displayed.firstIndex(of: address) else { return displayed }
+        var next = displayed
+        next.remove(at: from)
+        next.insert(address, at: toFront ? 0 : next.count)
         return next
     }
 

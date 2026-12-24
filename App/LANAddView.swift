@@ -23,6 +23,8 @@ import TVCore
     private(set) var backup: BackupDocument?
     /// The sign-ins that came with it, opened with this screen's key (`SignInTransfer`), until Merge or Replace saves them.
     private(set) var signIns: [TransferSignIn] = []
+    /// The sending device's copies of what this one would download again.
+    private(set) var copies = TransferCopies()
     /// Sign-ins came but didn't open (a changed byte, or a code from before Start Again).
     private(set) var signInsUnreadable = false
     /// What became of the last address received.
@@ -66,6 +68,9 @@ import TVCore
         case .backup:
             LANDropServer(code: code, onBackup: { [weak self] backup, sealed in Task { @MainActor in self?.receive(backup, sealed: sealed, id: id) } },
                           onStop: onStop)
+        case .songsFile:
+            // Import Playlist drops files with its own session (MusicFileDropSession); this screen never does.
+            preconditionFailure("Add from Another Device doesn't drop files")
         }
         self.server = server
         Task {
@@ -110,8 +115,9 @@ import TVCore
         guard id == serverID, server != nil else { return }
         if let sealed {
             if let key = transferKey, let link = address.flatMap({ BackupTransferLink(page: $0, key: key) }),
-               let opened = try? SignInTransfer.open(sealed, key: key, link: link) {
-                signIns = opened
+               let opened = try? SignInTransfer.openAll(sealed, key: key, link: link) {
+                signIns = opened.signIns
+                copies = opened.copies
             } else {
                 signInsUnreadable = true
                 Diagnostics.shared.record(.warning, "lan-drop", "sign-ins with the backup didn't open")
@@ -273,7 +279,7 @@ struct BackupReceiveView: View {
     var body: some View {
         Group {
             if let backup = session.backup {
-                RestoreBackupView(source: .file(backup), signIns: session.signIns, signInsUnreadable: session.signInsUnreadable)
+                RestoreBackupView(source: .file(backup), signIns: session.signIns, copies: session.copies, signInsUnreadable: session.signInsUnreadable)
             } else { page }
         }
         .task { session.start() }
@@ -333,7 +339,7 @@ struct BackupReceiveView: View {
 }
 
 /// The page's address as a QR code, on white so a phone's camera reads it in a dark room.
-private struct LANQRCode: View {
+struct LANQRCode: View {
     let address: URL?
     let side: CGFloat
     var body: some View {

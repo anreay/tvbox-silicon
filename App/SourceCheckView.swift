@@ -26,14 +26,14 @@ extension Store {
     func checkSources(_ only: [Site]? = nil) {
         guard let config = subscription else { return }
         let sites = (only ?? orderedSites(config)).filter { !$0.isCloudFiles }
-        sourceCheck.start(sites, probe: Self.sourceProbe(config))
+        sourceCheck.start(sites, origin: config.origin, deadline: SourceCheckDeadline.current, probe: Self.sourceProbe(config))
     }
 
     /// Check These Again (#4418): asks only the sources the check listed as not responding, hidden ones too, since
     /// many are only briefly down. The others keep their answers; a source that answers now moves to Response Times.
     func recheckFailingSources() {
         guard let config = subscription else { return }
-        sourceCheck.recheck(sourceCheck.failing, probe: Self.sourceProbe(config))
+        sourceCheck.recheck(sourceCheck.failing, deadline: SourceCheckDeadline.current, probe: Self.sourceProbe(config))
     }
 
     /// One source's home page against the check's deadline.
@@ -58,6 +58,7 @@ extension Store {
         let check = sourceCheck
         if check.running { return L10n.text("Checking %lld of %lld", check.done, check.total) }
         guard check.finishedAt != nil else { return L10n.text("Find sources that stopped working") }
+        if let partial = check.partialStatus { return partial }
         let failing = check.failing.count
         return failing == 0 ? L10n.text("All responding") : L10n.text("%lld not responding", failing)
     }
@@ -70,6 +71,11 @@ extension Store {
 struct SourceCheckView: View {
     @Environment(Store.self) private var store
     @State private var confirmsHiding = false
+    #if os(tvOS)
+    @FocusState private var focusedSite: Site.ID?
+    /// Only an explicit Hide requests a focus move. The check and normal browsing must not steal focus.
+    @State private var focusAfterHide = false
+    #endif
     /// The deadline the next check gives each source (#5793). A check under way keeps the one it started with.
     @StoredSetting(SourceCheckDeadline.key) private var deadline = SourceCheckDeadline.normal.rawValue
 
@@ -80,7 +86,7 @@ struct SourceCheckView: View {
         // A source hidden here sinks below the ones still needing a decision, so hiding has a visible effect and a
         // long list keeps the actionable sources at the top instead of leaving greyed-out rows mixed in (#5745).
         let ordered = shown + failing.filter { isHidden($0) }
-        page(check: check, failing: ordered, shown: shown)
+        resultsPage(check: check, failing: ordered, shown: shown)
             .confirmationDialog(L10n.text("Hide %lld Sources?", shown.count), isPresented: $confirmsHiding, titleVisibility: .visible) {
                 Button(L10n.text("Hide These")) { setHidden(shown, true) }
                 Button(L10n.text("Cancel"), role: .cancel) {}
@@ -89,7 +95,7 @@ struct SourceCheckView: View {
             }
             // Opening the page the first time starts a check, once the sources have loaded; coming back shows the latest one.
             .task(id: store.subscription == nil) {
-                if store.subscription != nil, !check.running, check.finishedAt == nil { store.checkSources() }
+                if store.subscription != nil, !check.running, check.outcomes.isEmpty { store.checkSources() }
             }
             #if DEBUG
             // `-qaRecheckSources <seconds>`: once the first check is done, Check These Again that many seconds later (#4418).
@@ -100,6 +106,27 @@ struct SourceCheckView: View {
                 store.recheckFailingSources()
             }
             #endif
+    }
+
+    /// The row that was hidden moves to the bottom immediately. Keep the next actionable decision on screen
+    /// instead of following that row down the hidden tail (#8430).
+    @ViewBuilder
+    private func resultsPage(check: SourceCheck, failing: [Site], shown: [Site]) -> some View {
+        #if os(tvOS)
+        ScrollViewReader { proxy in
+            page(check: check, failing: failing, shown: shown)
+                .onChange(of: shown.map(\.id)) { _, _ in
+                    guard focusAfterHide else { return }
+                    focusAfterHide = false
+                    // If everything is hidden or still being asked, leave the remaining controls reachable.
+                    guard let next = shown.first(where: { !check.isAsking($0) }) else { return }
+                    proxy.scrollTo(next.id, anchor: .top)
+                    focusedSite = next.id
+                }
+        }
+        #else
+        page(check: check, failing: failing, shown: shown)
+        #endif
     }
 
     @ViewBuilder
@@ -127,12 +154,18 @@ struct SourceCheckView: View {
                         .accessibilityIdentifier("sourceCheck.hideAll")
                     ForEach(failing) { site in
                         let asking = check.isAsking(site)
-                        Button { setHidden([site], !isHidden(site)) } label: {
+                        Button {
+                            let hidden = isHidden(site)
+                            if !hidden, store.subscription != nil { focusAfterHide = true }
+                            setHidden([site], !hidden)
+                        } label: {
                             TVSettingsRowLabel(title: site.name, detail: asking ? L10n.text("Checking…") : reason(site),
                                                value: asking ? nil : L10n.text(isHidden(site) ? "Hidden" : "Hide"), busy: asking)
                         }
                         .glassRow()
                         .disabled(asking)
+                        .focused($focusedSite, equals: site.id)
+                        .id(site.id)
                     }
                 }
             }
@@ -226,6 +259,7 @@ struct SourceCheckView: View {
                 : L10n.text("Checking %lld of %lld", check.done, check.total)
         }
         guard let date = check.finishedAt else { return L10n.text("Not checked yet") }
+        if let partial = check.partialStatus { return partial }
         return L10n.text("Last checked %@", date.formatted(date: .omitted, time: .shortened))
     }
 
@@ -243,7 +277,7 @@ struct SourceCheckView: View {
     /// Why a source is listed, and which subscription it came from.
     private func reason(_ site: Site) -> String {
         let why: String = switch store.sourceCheck.outcome(site) {
-        case .timedOut: L10n.text("No answer in %lld seconds", SourceCheckDeadline.inUse)
+        case .timedOut: L10n.text("No answer in %lld seconds", store.sourceCheck.timeout(for: site) ?? SourceCheckDeadline.inUse)
         case .failed(let message): message
         default: ""
         }
@@ -278,7 +312,7 @@ struct SourceCheckView: View {
 
 #if !os(tvOS)
 /// The check's progress: where it is, a bar, and how many answered.
-private struct SourceCheckProgress: View {
+struct SourceCheckProgress: View {
     let title: String
     let counts: String
     /// What asking the not-responding sources again found.
@@ -306,3 +340,12 @@ private struct SourceCheckProgress: View {
     }
 }
 #endif
+
+private extension SourceCheck {
+    var partialStatus: String? {
+        let unchecked = sites.filter { outcomes[$0.id] == nil || waiting.contains($0.id) }.count
+        guard stopped || unchecked > 0 else { return nil }
+        let count = L10n.text("%lld not checked", unchecked)
+        return stopped ? L10n.text("Stopped.") + " " + count : count
+    }
+}

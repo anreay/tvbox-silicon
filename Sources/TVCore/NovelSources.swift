@@ -150,6 +150,17 @@ public final class NovelSources: @unchecked Sendable {
         return list
     }
 
+    /// Lists an address whose sources couldn't be downloaded now: `downloadMissing` gets them later.
+    func remember(_ address: URL, name: String? = nil) {
+        let new = lock.withLock {
+            guard !listed.contains(where: { $0.address == address }) else { return false }
+            listed.append(NovelSourceList(address: address, count: 0, updated: .distantPast, name: Self.cleaned(name)))
+            save()
+            return true
+        }
+        if new { changed() }
+    }
+
     /// The lists the last page of lists offered; adding a list leaves it here, shown as added.
     public var offers: [NovelSourceOffer] { lock.withLock { offered } }
     /// Replaces the offered lists (an empty array clears them).
@@ -163,22 +174,32 @@ public final class NovelSources: @unchecked Sendable {
     public func refresh(_ address: URL, name: String? = nil) async throws -> NovelSourceList {
         try add(address, data: try await Self.download(address), name: name)
     }
-    public func refreshAll(_ mode: SubscriptionAutoUpdate = .onLaunch, http: HTTPClient = HTTPClient()) async -> Int {
-        var failures = 0
+    public func refreshAll(_ mode: SubscriptionAutoUpdate = .onLaunch, http: HTTPClient = HTTPClient()) async -> [SourceRefresh.Failure] {
+        var failures: [SourceRefresh.Failure] = []
         for list in lists {
             if Task.isCancelled { break }
-            guard SourceSync.fetchable(list.address) != nil, mode.isDue(fetched: list.updated) else { continue }
+            guard Self.refreshable(list.address), mode.isDue(fetched: list.updated) else { continue }
             do {
                 let data = try await Self.download(list.address, http: http)
                 try Task.checkCancellation()
                 guard lists.contains(where: { $0.address == list.address && $0.updated == list.updated }) else { continue }
                 try add(list.address, data: data)
-            } catch { failures += SourceRefresh.failure("novel", error) }
+            } catch {
+                if let failure = SourceRefresh.failure(.bookSourceList, item: list.address.absoluteString, name: Self.title(of: list), error) {
+                    failures.append(failure)
+                }
+            }
         }
         return failures
     }
 
-    private static func download(_ address: URL, http: HTTPClient = HTTPClient()) async throws -> Data {
+    /// Whether a list (of book sources, or `MangaSources`' of comic sources) can be read again. One added from a file whose copy isn't kept has nothing to read: it keeps the
+    /// sources read then, and asking again only failed, on every automatic update (1.8.61).
+    static func refreshable(_ address: URL) -> Bool {
+        SourceSync.fetchable(address) != nil && !ImportedFiles.isMissing(address.absoluteString)
+    }
+
+    static func download(_ address: URL, http: HTTPClient = HTTPClient()) async throws -> Data {
         try await http.get(address, headers: ["User-Agent": HTTPClient.subscriptionUserAgent], fresh: true, limit: HTTPClient.subscriptionLimit).0
     }
 

@@ -28,7 +28,7 @@ extension BackupDocument {
         switch part {
         case .profiles: profiles.count
         case .subscriptions: profiles.reduce(0) { $0 + $1.subscriptions.count }
-        case .favorites: profiles.reduce(0) { $0 + $1.favorites.count + $1.musicCollections.count + $1.playlists.count }
+        case .favorites: profiles.reduce(0) { $0 + $1.favorites.count + $1.musicCollections.count + $1.playlists.count + ($1.videoPlaylists?.count ?? 0) }
         case .history: profiles.reduce(0) { $0 + $1.history.count }
         case .followed: profiles.reduce(0) { $0 + $1.followedShows.count + $1.followedTitles.count }
         case .sourceSettings: profiles.reduce(0) { $0 + $1.sourceSettingsCount }
@@ -62,7 +62,7 @@ extension BackupDocument {
         if !picked.contains(.comicSources) { copy.comicRepositories = []; copy.comicSources = [] }
         if !picked.contains(.liveSources) { copy.livePluginSources = []; copy.livePlugins = [] }
         if !picked.contains(.subtitleSources) { copy.subtitleSources = nil }
-        if !picked.contains(.danmakuServers) { copy.danmakuServers = [] }
+        if !picked.contains(.danmakuServers) { copy.danmakuServers = []; copy.danmakuServerNames = nil }
         if !picked.contains(.servers) { copy.servers = [] }
         return copy
     }
@@ -71,7 +71,7 @@ extension BackupDocument {
 extension ProfileBackup {
     /// The profile's source choices, counted for the sending page.
     var sourceSettingsCount: Int {
-        pinnedSources.count + hiddenSources.count + hiddenLiveSources.count + searchSources.count + sourceOrder.count
+        pinnedSources.count + hiddenSources.count + (hiddenHistorySources?.count ?? 0) + hiddenLiveSources.count + searchSources.count + sourceOrder.count
             + (sourceGroups?.count ?? 0) + (sourceAliases?.count ?? 0) + (pinnedTabs?.count ?? 0) + (hiddenTabs?.count ?? 0)
             + (watchNowHidden?.count ?? 0)
     }
@@ -84,11 +84,13 @@ extension ProfileBackup {
             copy.favorites = favorites; copy.ownSongs = ownSongs; copy.favoritesOrder = favoritesOrder
             copy.favoriteFolders = favoriteFolders; copy.favoritePins = favoritePins
             copy.musicCollections = musicCollections; copy.musicArtists = musicArtists; copy.playlists = playlists
+            copy.videoPlaylists = videoPlaylists
         }
         if picked.contains(.history) { copy.history = history }
         if picked.contains(.followed) { copy.followedShows = followedShows; copy.followedTitles = followedTitles }
         if picked.contains(.sourceSettings) {
             copy.pinnedSources = pinnedSources; copy.hiddenSources = hiddenSources
+            copy.hiddenHistorySources = hiddenHistorySources
             copy.searchSourcesMode = searchSourcesMode; copy.searchSources = searchSources
             copy.hiddenLiveSources = hiddenLiveSources; copy.sourceOrder = sourceOrder; copy.sourceOrderOn = sourceOrderOn
             copy.watchNowRows = watchNowRows; copy.watchNowHidden = watchNowHidden

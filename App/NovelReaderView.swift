@@ -10,7 +10,7 @@ import UIKit
 import AppKit
 #endif
 
-/// One imported illustration in the scroll reader. The chapter's pictures are decoded off the main thread before
+/// One illustration in the scroll reader. The chapter's pictures are decoded off the main thread before
 /// it shows (`NovelIllustrations.prepare`); one let go since is decoded again off the main thread. A missing or
 /// broken picture leaves a small caption instead of failing the chapter.
 struct NovelChapterImage: View {
@@ -39,8 +39,7 @@ struct NovelChapterImage: View {
         }
         .task(id: image.file) {
             guard cgImage == nil else { return }
-            let book = book, file = image.file
-            cgImage = await Task.detached(priority: .userInitiated) { NovelIllustrations.decode(book, file: file) }.value
+            cgImage = await NovelIllustrations.fetch(book, image)
         }
     }
 }
@@ -155,6 +154,7 @@ struct NovelPageKey: Equatable {
     @ObservationIgnored var heights: [String: CGFloat] = [:]
     /// The longest displacement in the active touch. Tracking the touch must not invalidate the scroll layout.
     @ObservationIgnored var scrollTouchDistance: CGFloat = 0
+    @ObservationIgnored private var progress = NovelLibrary.ReaderProgress()
     @ObservationIgnored private var saved = Date.distantPast
 
     init(_ reading: NovelReading) {
@@ -214,8 +214,16 @@ struct NovelPageKey: Equatable {
     func load(_ index: Int, refresh: Bool = false) async throws -> NovelContent {
         if !refresh, let content = contents[index] { return content }
         let source = try await NovelBooks.shared.content(book, chapters: chapters, index: index, refresh: refresh)
-        // An imported EPUB's pictures are decoded off the main thread before the chapter is laid out (#6931).
-        await NovelIllustrations.prepare(book, source)
+        // Its pictures are downloaded (a source's, #3584) and decoded off the main thread before the chapter is laid
+        // out (#6931); pages laid out before a slow site's arrived are laid out again with them.
+        if let late = await NovelIllustrations.prepare(book, source) {
+            Task { [weak self] in
+                await late.value
+                guard let self, contents[index] != nil else { return }
+                paged[index] = nil
+                pictureRound += 1
+            }
+        }
         if refresh { paged[index] = nil }
         lineStarts[index] = nil
         fetched[index] = source
@@ -288,7 +296,7 @@ struct NovelPageKey: Equatable {
                 let target = min(made.count - 1, max(0, Int((Double(made.count) * position).rounded(.down))))
                 scroll(to: position > 0 ? made[target].id : made.first?.id)
             }
-            save(force: true)
+            save(force: true, opening: position, relayout: exact != nil || refresh)
             fetchNeighbours(of: index)
         } catch is CancellationError {
         } catch {
@@ -373,10 +381,13 @@ struct NovelPageKey: Equatable {
     }
 
     /// Moves between the page and scroll layouts, keeping the place.
-    func switchLayout(to turn: NovelPageTurn) {
+    func switchLayout(from previous: NovelPageTurn, to turn: NovelPageTurn) {
+        // Flush a turn inside the save interval before establishing the new layout's baseline.
+        save(force: true, layout: previous)
         switch turn {
         case .pages:
             let chapter = scrollChapter
+            defer { save(force: true, relayout: true) }
             guard let content = contents[chapter] else {
                 // Chapter text not cached yet: fall back to opening it at the current scroll fraction.
                 var fraction = 0.0
@@ -456,21 +467,28 @@ struct NovelPageKey: Equatable {
         save()
     }
 
-    func save(force: Bool = false) {
+    func save(force: Bool = false, opening: Double? = nil, relayout: Bool = false, layout: NovelPageTurn? = nil) {
+        let pagesLayout = (layout ?? NovelStore.shared.pageTurn) == .pages
         guard force || Date().timeIntervalSince(saved) > 2 else { return }
         if pagesLayout {
             guard let place, chapters.indices.contains(place.chapter), let content = contents[place.chapter] else { return }
             saved = Date()
             let length = max(1, NovelTypeStyle.length(content))
-            NovelStore.shared.record(book, chapter: chapters[place.chapter], count: chapters.count, position: Double(place.location) / Double(length), chapters: chapters)
+            record(place.chapter, Double(place.location) / Double(length))
         } else {
             guard let anchor, let at = lineIndex[anchor], lines.indices.contains(at) else { return }
             let line = lines[at]
             guard chapters.indices.contains(line.chapter) else { return }
             saved = Date()
             let count = max(1, counts[line.chapter] ?? 1)
-            NovelStore.shared.record(book, chapter: chapters[line.chapter], count: chapters.count,
-                                     position: Double(line.offset) / Double(count), chapters: chapters, deferDiskWrite: !force)
+            record(line.chapter, Double(line.offset) / Double(count))
+        }
+
+        func record(_ chapter: Int, _ displayed: Double) {
+            guard progress.moved(to: chapter, position: displayed, relayout: relayout) else { return }
+            // Keep the requested fraction on open. The nearest line or character can round it down.
+            NovelStore.shared.record(book, chapter: chapters[chapter], count: chapters.count, position: opening ?? displayed,
+                                     chapters: chapters, deferDiskWrite: !pagesLayout && !force)
         }
     }
 
@@ -706,7 +724,16 @@ struct NovelReaderView: View {
     /// A press on the page that already started Read Aloud, until the finger lifts.
     @State private var pressStarted = false
     @State private var chrome = true
+    /// Until the reader has dismissed the controls once themselves (#8746), opening a book leaves them up:
+    /// auto-hiding after 1.5 s left a first reader with no visible way out, and nothing says a tap brings them back.
+    @StoredSetting("novel.chromeDismissed") private var chromeDismissed = false
     @State private var panel: Panel?
+    #if os(iOS)
+    /// How far the open panel has been pulled down by its grabber; past the threshold it closes (#8790).
+    @State private var panelDrag: CGFloat = 0
+    #endif
+    /// The reader's size, used only to locate the trailing and bottom edges for back gestures.
+    @State private var readerSize: CGSize = .zero
     @State private var showContents = false
     @State private var showsSources = false
     @State private var showDownload = false
@@ -727,6 +754,11 @@ struct NovelReaderView: View {
     #if os(iOS)
     /// Taps and keys turning the curled page.
     @State private var curlRequest = NovelCurlRequest()
+    /// A cover, ripple or ink turn played over the current page: 0 at rest, 1 once the next page is shown.
+    @State private var effectProgress: Double = 0
+    @State private var effectForward = true
+    /// Where the ripple or ink starts: the tap or the drag that asked for the turn.
+    @State private var effectOrigin: CGPoint?
     /// The picture being picked for the background (#1265).
     @State private var pickedPhoto: PhotosPickerItem?
     #elseif os(macOS)
@@ -788,9 +820,14 @@ struct NovelReaderView: View {
     }
     private var lineHeight: CGFloat { store.fontSize * store.lineHeight }
     #if os(tvOS)
-    private let chromeFont: CGFloat = 22
+    // The running head and page count, read from the couch: 22 pt light at 60% measured about 4:1 on the brown theme.
+    private let chromeFont: CGFloat = 24
+    private let chromeWeight = Font.Weight.regular
+    private let chromeOpacity = 0.75
     #else
     private let chromeFont: CGFloat = 12
+    private let chromeWeight = Font.Weight.light
+    private let chromeOpacity = 0.6
     #endif
 
     var body: some View {
@@ -799,15 +836,43 @@ struct NovelReaderView: View {
             if model.place != nil || !model.lines.isEmpty {
                 if store.pageTurn == .pages { pager } else { column }
             } else if let failure = model.failure {
+                // Another source is often the way on (one that needs a web browser never loads on the TV).
                 ErrorState(title: L10n.text("Unable to Load"), message: failure, details: "",
-                           retry: { Task { await model.open(model.currentChapter) } }, goBack: { close() }, backTitle: L10n.text("Close"))
+                           retry: { Task { await model.open(model.currentChapter) } },
+                           alternate: (L10n.text("Change Source"), "arrow.left.arrow.right", { showsSources = true }),
+                           goBack: { close() }, backTitle: L10n.text("Close"))
                     .padding()
             } else {
                 ProgressView().appControlSize(.large)
             }
+            #if os(tvOS)
+            // Apple TV: Text's and Theme's options take the right side of the screen and the bar steps away, so the
+            // page shows beside them as they change.
+            if chrome, panel == .text || panel == .theme || panel == .listen {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    switch panel {
+                    case .text: textSidePanel
+                    case .theme: themeSidePanel
+                    default: listenSidePanel
+                    }
+                }
+                .transition(.move(edge: .trailing))
+            } else if chrome {
+                controls.transition(.opacity)
+            }
+            #else
             if chrome { controls.transition(.opacity) }
+            #endif
         }
         .foregroundStyle(colors.text)
+        #if os(iOS)
+        // Back gestures observe drags alongside the page's own gestures, so swipes still turn pages and vertical
+        // drags still scroll. A back fires only for a drag starting in an edge and travelling along that edge's
+        // axis. Both are off by default; the edge bounds need the reader's measured size.
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { readerSize = $0 }
+        .simultaneousGesture(backGesture(in: readerSize), including: store.swipeBack || store.swipeUpBack ? .all : .subviews)
+        #endif
         .environment(\.colorScheme, dark ? .dark : .light)
         .task(id: "\(model.autoAdvance)-\(store.autoAdvancePagesPerMinute)-\(store.pageTurn)") {
             await readAutomatically()
@@ -833,20 +898,35 @@ struct NovelReaderView: View {
         #endif
         #if os(tvOS)
         .onExitCommand {
-            if panel != nil { withAnimation(.smooth) { panel = nil } } else if chrome { close() } else { withAnimation(.smooth) { chrome = true } }
+            // A reader with only an error on it closes: its tools over the error led nowhere.
+            let failedOnly = model.failure != nil && model.place == nil && model.lines.isEmpty
+            if panel != nil { withAnimation(.smooth) { panel = nil } }
+            else if chrome || failedOnly { close() } else { withAnimation(.smooth) { chrome = true } }
         }
+        // Play/Pause pauses reading aloud wherever focus is: on the bar's buttons it reached only the page before.
+        .onPlayPauseCommand { if readAloud.isReading(model) { readAloud.togglePause() } else { withAnimation(.smooth) { chrome.toggle() } } }
         .onChange(of: chrome, initial: true) { _, shown in
             guard shown else { return }
             Task { try? await Task.sleep(for: .milliseconds(80)); controlFocus = "contents" }
         }
+        // Into the side panel when it opens, and back to Text when Back closes it.
+        .onChange(of: panel) { old, new in
+            let side: Set<Panel?> = [.text, .theme, .listen]
+            guard side.contains(new) || side.contains(old) else { return }
+            Task {
+                try? await Task.sleep(for: .milliseconds(80))
+                controlFocus = side.contains(new) ? "side.first" : old == .text ? "text" : old == .theme ? "theme" : "listen"
+            }
+        }
         #endif
-        .sheet(isPresented: $showContents) {
+        .tvFullScreen(isPresented: $showContents) {
             NovelReaderContents(model: model, colors: colors, dark: dark, showsBookmarks: $contentsShowsBookmarks, close: { showContents = false }) { index, position in
                 showContents = false
                 Task { await model.open(index, position: position) }
             }
         }
-        .sheet(isPresented: $showsSources) {
+        // Apple TV: the whole screen, as its other pages; a sheet there is a small card that squeezed the list.
+        .tvFullScreen(isPresented: $showsSources) {
             NavigationStack {
                 NovelSourcePicker(book: model.book, alternatives: []) { other in switchSource(to: other) }
                     #if !os(tvOS)
@@ -859,7 +939,7 @@ struct NovelReaderView: View {
             .presentationBackground(colors.background)
             #endif
         }
-        .sheet(isPresented: $showDownload) {
+        .tvFullScreen(isPresented: $showDownload) {
             NovelDownloadSheet(model: model,
                                colors: NovelListColors(background: colors.background, text: colors.text, accent: Brand.accent),
                                close: { showDownload = false })
@@ -869,12 +949,13 @@ struct NovelReaderView: View {
             .presentationBackground(colors.background)
             #endif
         }
-        .onChange(of: store.pageTurn) { _, turn in model.switchLayout(to: turn) }
+        .onChange(of: store.pageTurn) { old, turn in model.switchLayout(from: old, to: turn) }
         // Read Aloud: the page follows the sentence being read, and turns in the middle of one that runs over it.
         .onChange(of: readAloud.current) { old, new in follow(from: old, to: new) }
         .task(id: "\(String(describing: readAloud.current))-\(readAloud.phase == .playing)-\(readAloud.rate)") { await turnWithinSentence() }
         .onChange(of: chrome) { _, shown in
             if shown, panel == nil, readAloud.isReading(model) { panel = .listen }
+            if !shown { chromeDismissed = true }
         }
         .onChange(of: store.font) { _, font in fonts.prepare(font) }
         .task { await store.loadBackground() }
@@ -937,7 +1018,8 @@ struct NovelReaderView: View {
             }
             if UserDefaults.standard.bool(forKey: "qaNovelChrome") || panel != nil { return }
             #endif
-            withAnimation(.smooth) { chrome = false }
+            // A reader who has never dismissed the controls keeps them until their own tap does (#8746).
+            if chromeDismissed { withAnimation(.smooth) { chrome = false } }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.save(force: true) }
@@ -974,10 +1056,10 @@ struct NovelReaderView: View {
             ZStack(alignment: .topLeading) {
                 if let place = model.place {
                     #if os(iOS)
-                    if store.curl {
-                        curlPager(place, frame: frame, key: key)
-                    } else {
-                        slidingPages(place, frame: frame, key: key, width: geometry.size.width)
+                    switch store.turnStyle {
+                    case .curl: curlPager(place, frame: frame, key: key)
+                    case .slide, .instant: slidingPages(place, frame: frame, key: key, width: geometry.size.width)
+                    case .cover, .ripple, .ink: effectPages(place, frame: frame, key: key, size: geometry.size)
                     }
                     #else
                     slidingPages(place, frame: frame, key: key, width: geometry.size.width)
@@ -989,21 +1071,21 @@ struct NovelReaderView: View {
             .contentShape(Rectangle())
             #if os(iOS)
             // With the curl, UIKit's page curl takes the finger.
-            .gesture(swipe(width: geometry.size.width), including: store.curl ? .subviews : .all)
+            .gesture(swipe(width: geometry.size.width), including: store.turnStyle.usesUIKitPager ? .subviews : .all)
             #endif
             #if !os(tvOS)
             .onTapGesture { location in tap(location, size: geometry.size) }
-            // Press and hold a sentence: Read Aloud starts there.
+            // Press and hold a sentence: Read Aloud starts there, unless that trigger is turned off (#7426).
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.45).sequenced(before: DragGesture(minimumDistance: 0))
                     .onChanged { value in
-                        guard case .second(true, let drag?) = value, !pressStarted else { return }
+                        guard store.longPressReadAloud, case .second(true, let drag?) = value, !pressStarted else { return }
                         pressStarted = true
                         readFromPoint(drag.startLocation, frame: frame, key: key)
                     }
                     .onEnded { value in
                         defer { pressStarted = false }
-                        guard !pressStarted, case .second(true, let drag) = value else { return }
+                        guard store.longPressReadAloud, !pressStarted, case .second(true, let drag) = value else { return }
                         readFromPoint(drag?.startLocation ?? .zero, frame: frame, key: key)
                     }
             )
@@ -1041,11 +1123,51 @@ struct NovelReaderView: View {
     }
 
     #if os(iOS)
+    /// Cover, ripple and ink: the current page stays put while the next one is revealed with the mode's effect.
+    /// The neighbour comes from the same `model.step` as a slide turn, so the book's ends and a chapter that
+    /// hasn't arrived still stop a turn where they always did. Nothing is drawn again when the turn ends:
+    /// `turn(forward:)` moves the model to that page and resets the progress without an animation.
+    @ViewBuilder private func effectPages(_ place: NovelPlace, frame: NovelPageFrame, key: NovelPageKey, size: CGSize) -> some View {
+        let style = store.turnStyle
+        let timing = style.timing
+        let progress = min(1, max(0, effectProgress))
+        let target = model.step(from: place, forward: effectForward, key: key)
+        ZStack(alignment: .topLeading) {
+            page(place, frame: frame, key: key)
+                .blur(radius: style == .ink ? timing.inkBlur * progress : 0)
+                .opacity(style == .ink ? 1 - progress * 0.35 : 1)
+            // There at rest too, wholly masked: a page inserted as the turn starts gets the turn's end at once, and a tap
+            // showed it with no ripple or ink (as the slide's, #3685).
+            if let target {
+                page(target, frame: frame, key: key)
+                    .modifier(NovelTurnReveal(style: style, progress: progress, forward: effectForward,
+                                              origin: effectOrigin, size: size, timing: timing))
+            }
+        }
+        .overlay {
+            if style == .ripple {
+                NovelRippleRings(progress: progress, origin: effectOrigin, size: size, timing: timing)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// A drag that already brought the effect part of the way plays only the rest of the mode's duration.
+    private func effectAnimation(_ timing: NovelTurnTiming, from progress: Double = 0) -> Animation {
+        let remaining = timing.duration * max(0.15, 1 - min(1, max(0, progress)))
+        switch timing.curve {
+        case .easeOut: return .easeOut(duration: remaining)
+        case .easeInOut: return .easeInOut(duration: remaining)
+        case .smooth: return .smooth(duration: remaining)
+        }
+    }
+
     private func curlPager(_ place: NovelPlace, frame: NovelPageFrame, key: NovelPageKey) -> some View {
         // Hosted pages don't inherit the reader's environment: they get its text colour and appearance here.
         let colors = colors, dark = dark
         return NovelCurlPager(place: place, key: key, request: curlRequest, paper: colors.background,
                               step: { model.step(from: $0, forward: $1, key: key) },
+                              guardsEdges: store.swipeBack,
                               page: { AnyView(page($0, frame: frame, key: key).foregroundStyle(colors.text).environment(\.colorScheme, dark ? .dark : .light)) },
                               moved: { model.move(to: $0) },
                               blocked: { place, forward in Task { _ = await model.fetchNeighbour(of: place, forward: forward) } })
@@ -1108,9 +1230,9 @@ struct NovelReaderView: View {
                 // The running head stays off a chapter's first page, where its title is printed large.
                 if spread > 0 {
                     Text(model.title(of: place.chapter))
-                        .font(.system(size: chromeFont, weight: .light))
+                        .font(.system(size: chromeFont, weight: chromeWeight))
                         .lineLimit(1)
-                        .opacity(chrome ? 0 : 0.6)
+                        .opacity(chrome ? 0 : chromeOpacity)
                         .frame(width: frame.textWidth)
                         .position(x: frame.midX, y: frame.headY)
                 }
@@ -1120,9 +1242,9 @@ struct NovelReaderView: View {
                     if model.fetching != nil { ProgressView().appControlSize(.mini) }
                     Text("\(spread + 1) / \(pages.spreadCount)")
                 }
-                .font(.system(size: chromeFont, weight: .light).monospacedDigit())
+                .font(.system(size: chromeFont, weight: chromeWeight).monospacedDigit())
                 .lineLimit(1)
-                .opacity(chrome ? 0 : 0.6)
+                .opacity(chrome ? 0 : chromeOpacity)
                 .frame(width: frame.textWidth)
                 .position(x: frame.midX, y: frame.footY)
             } else if let failure = model.missing[place.chapter] {
@@ -1163,32 +1285,90 @@ struct NovelReaderView: View {
 
     #if os(iOS)
     private func swipe(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 14)
+        // One set of gesture numbers for every mode, so the effects answer the same drag as the slide.
+        let timing = store.turnStyle.timing
+        return DragGesture(minimumDistance: timing.minimumDistance)
             .onChanged { value in
                 guard !turning, let place = model.place, let key = pageKey else { return }
+                // Only a drag that already qualifies as a back yields the page turn. A reverse swipe from the
+                // same edge still turns the page, and a short edge drag still gives the normal page preview.
+                if backGestureClaims(value) {
+                    if drag != 0 || effectProgress != 0 { withAnimation(.smooth(duration: 0.2)) { drag = 0; effectProgress = 0 } }
+                    return
+                }
+                // With no animation the page doesn't follow the finger either (#8191).
+                if store.turnStyle == .instant { return }
                 let dx = value.translation.width
                 // Past the book's ends, or before the next chapter arrives, the page only gives a little.
                 let open = model.step(from: place, forward: dx < 0, key: key) != nil
-                drag = open ? dx : dx * 0.25
+                if store.turnStyle.usesEffect, open {
+                    // The effect follows the finger: it is drawn from the touch up to the committed turn.
+                    effectOrigin = value.startLocation
+                    effectForward = dx < 0
+                    effectProgress = min(0.85, abs(dx) / width)
+                } else {
+                    drag = open ? dx : dx * 0.25
+                }
             }
             .onEnded { value in
                 guard !turning else { return }
+                if backGestureClaims(value) { return }
                 let travel = value.predictedEndTranslation.width
-                if travel < -width * 0.3 { turn(forward: true) }
-                else if travel > width * 0.3 { turn(forward: false) }
-                else { withAnimation(.smooth(duration: 0.25)) { drag = 0 } }
+                effectOrigin = value.startLocation
+                if travel < -width * timing.commitFraction { turn(forward: true) }
+                else if travel > width * timing.commitFraction { turn(forward: false) }
+                else { withAnimation(.smooth(duration: 0.25)) { drag = 0; effectProgress = 0 } }
             }
+    }
+    #endif
+
+    // MARK: Back gestures
+
+    /// Observes drags alongside the page's own gestures. A back fires only when the drag *starts* inside an edge
+    /// and travels far enough along that edge's axis, so no two gestures claim the same drag. Both are off by default.
+    #if !os(tvOS)
+    private func backGesture(in size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: NovelBackGesture.edgeWidth)
+            .onEnded { value in
+                guard store.swipeBack || store.swipeUpBack,
+                      panel == nil, !showContents, !showsSources, !showDownload else { return }
+                let start = value.startLocation, travel = value.translation
+                if store.swipeBack, NovelBackGesture.inLeadingEdge(start), NovelBackGesture.isSwipeBack(travel) {
+                    close()
+                } else if store.swipeBack, NovelBackGesture.inTrailingEdge(start, in: size),
+                          NovelBackGesture.isSwipeBackFromTrailing(travel) {
+                    close()
+                } else if store.swipeUpBack, NovelBackGesture.inBottomEdge(start, in: size),
+                          NovelBackGesture.isSwipeUpBack(travel) {
+                    close()
+                }
+            }
+    }
+
+    /// Whether a horizontal page-turn drag belongs to the side back gesture instead. Checking both the edge and
+    /// the direction lets a reverse swipe from the same edge keep turning a page.
+    private func backGestureClaims(_ value: DragGesture.Value) -> Bool {
+        guard store.swipeBack, panel == nil, !showContents, !showsSources, !showDownload else { return false }
+        if NovelBackGesture.inLeadingEdge(value.startLocation), NovelBackGesture.isSwipeBack(value.translation) {
+            return true
+        }
+        return NovelBackGesture.inTrailingEdge(value.startLocation, in: readerSize)
+            && NovelBackGesture.isSwipeBackFromTrailing(value.translation)
     }
     #endif
 
     // MARK: Turning
 
     private func tap(_ location: CGPoint, size: CGSize) {
+        #if os(iOS)
+        // A ripple or ink turn spreads from the tap that asked for it.
+        effectOrigin = location
+        #endif
         if panel != nil { withAnimation(.smooth) { panel = nil }; return }
         if chrome { withAnimation(.smooth) { chrome = false }; return }
         // A tap in the outer zones turns a page only while Tap to Turn is on (#3175): with it off,
         // a tap near the top or bottom only shows the chrome, so it never jumps a page by mistake.
-        if !store.tapToTurn {
+        if !store.tapToTurn || NovelTapTurnHitTest.wakesMenu(location: location, size: size) {
             withAnimation(.smooth(duration: 0.2)) { chrome = true }
             return
         }
@@ -1196,12 +1376,14 @@ struct NovelReaderView: View {
             switch NovelTapTurnHitTest.pagedDirection(location: location, size: size, mode: store.tapTurnMode) {
             case .previous: turn(forward: false)
             case .next: turn(forward: true)
-            case nil: withAnimation(.smooth(duration: 0.2)) { chrome = true }
+            case nil: break
             }
         } else {
-            if location.y < size.height * 0.3 { turn(forward: false) }
-            else if location.y > size.height * 0.7 { turn(forward: true) }
-            else { withAnimation(.smooth(duration: 0.2)) { chrome = true } }
+            switch NovelTapTurnHitTest.scrollDirection(location: location, size: size) {
+            case .previous: turn(forward: false)
+            case .next: turn(forward: true)
+            case nil: break
+            }
         }
     }
 
@@ -1213,12 +1395,28 @@ struct NovelReaderView: View {
         }
         guard !turning, let place = model.place, let key = pageKey else { return }
         guard let target = model.step(from: place, forward: forward, key: key) else {
-            withAnimation(.smooth(duration: 0.25)) { drag = 0 }
+            withAnimation(.smooth(duration: 0.25)) {
+                drag = 0
+                #if os(iOS)
+                effectProgress = 0
+                #endif
+            }
             Task { if await model.fetchNeighbour(of: place, forward: forward), model.place == place { turn(forward: forward) } }
             return
         }
         #if os(iOS)
         if store.curl { curlRequest = NovelCurlRequest(id: curlRequest.id + 1, forward: forward); return }
+        if store.turnStyle == .instant { drag = 0; model.move(to: target); return }
+        if store.turnStyle.usesEffect {
+            turning = true
+            // The page turned to waits on the side of the last turn; the other side's is put there first.
+            let waits = effectForward == forward
+            effectForward = forward
+            if waits { playEffect(to: target) } else {
+                Task { try? await Task.sleep(for: .milliseconds(20)); playEffect(to: target) }
+            }
+            return
+        }
         #endif
         turning = true
         withAnimation(.smooth(duration: 0.3)) {
@@ -1233,6 +1431,23 @@ struct NovelReaderView: View {
             turning = false
         }
     }
+
+    #if os(iOS)
+    private func playEffect(to target: NovelPlace) {
+        // A drag has already brought the effect part of the way; a tap starts it at rest.
+        withAnimation(effectAnimation(store.turnStyle.timing, from: effectProgress)) {
+            effectProgress = 1
+        } completion: {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                model.move(to: target)
+                effectProgress = 0
+            }
+            turning = false
+        }
+    }
+    #endif
 
     private func step(_ forward: Bool) {
         let current = model.currentChapter
@@ -1328,7 +1543,7 @@ struct NovelReaderView: View {
                 highlight: readAloud.isReading(model) ? readAloud.current : nil,
                 highlightColor: UIColor(highlightColor),
                 longPress: { line, offset in
-                    guard let start = model.typesetStart(ofLine: line.id) else { return }
+                    guard store.longPressReadAloud, let start = model.typesetStart(ofLine: line.id) else { return }
                     beginReading(chapter: start.chapter, location: start.location + offset, containing: true)
                 }
             )
@@ -1505,12 +1720,17 @@ struct NovelReaderView: View {
                 }
                 #endif
                 VStack(spacing: 2) {
+                    #if os(tvOS)
+                    Text(ContentText.display(model.book.name)).font(.system(size: 29, weight: .semibold))
+                    Text(model.currentTitle).font(.system(size: 23)).opacity(0.7)
+                    #else
                     Text(ContentText.display(model.book.name)).font(.footnote.weight(.semibold))
                     Text(model.currentTitle).font(.caption2).opacity(0.6)
+                    #endif
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
-                let marked = model.bookmark(among: store.bookmarks(model.book), key: pageKey)
+                let marked = model.bookmark(among: store.bookmarks(model.book, in: model.chapters), key: pageKey)
                 Button { toggleBookmark(marked) } label: { Image(systemName: marked == nil ? "bookmark" : "bookmark.fill") }
                     .buttonStyle(NovelRoundButtonStyle(size: 40))
                     .disabled(model.here == nil)
@@ -1540,6 +1760,12 @@ struct NovelReaderView: View {
             #else
             .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 22)
             #endif
+            #if os(tvOS)
+            // A section of its own across the screen: Up from the bar's tabs, which sit below the title between the
+            // buttons, found nothing above them and stayed put, so Bookmark, Download, Reload and Change Source were
+            // out of the remote's reach.
+            .focusSection()
+            #endif
             // The page's own colour fades in behind the bar, so the text never runs under the buttons.
             .background {
                 LinearGradient(stops: [.init(color: colors.background, location: 0), .init(color: colors.background, location: 0.8),
@@ -1557,6 +1783,9 @@ struct NovelReaderView: View {
                     .glassSurface(.regular, in: Capsule()).padding(.bottom, 10)
             }
             bottomPanel
+                #if os(tvOS)
+                .focusSection()
+                #endif
                 .background(alignment: .bottom) {
                     LinearGradient(colors: [colors.background.opacity(0), colors.background.opacity(0.9)], startPoint: .top, endPoint: .bottom)
                         .padding(.top, -60)
@@ -1574,26 +1803,40 @@ struct NovelReaderView: View {
 
     private var bottomPanel: some View {
         VStack(spacing: 16) {
+            #if os(iOS)
+            if panel != nil { panelGrabber }
+            #endif
             switch panel {
-            case .text: textSettings
-            case .theme:
+            case .text, .theme:
                 // The theme options (two swatch grids, colour rows and the background picker) are far taller
-                // than the text ones. Unbounded, the panel filled the screen, hid the page and the text jumped
-                // as options changed (#4493, #4759). Cap it near the text panel's height and scroll the rest,
-                // so both panels open the same way and the page stays put.
-                ScrollView { themeSettings }
-                    #if os(iOS)
-                    // The indicator otherwise runs over the switch and the photo picker while scrolling.
-                    .scrollIndicators(.hidden)
-                    #endif
-                    .frame(maxHeight: themePanelMaxHeight)
+                // than the text ones were. Unbounded, the panel filled the screen, hid the page and the text
+                // jumped as options changed (#4493, #4759), so it is capped and scrolls the rest. The text
+                // panel has since grown past the same height — dialogue highlighting, script and page-turn
+                // pickers, the swipe-back toggles — and unbounded it filled the screen with sliders that
+                // swallowed every drag, so it could not be swiped away as the theme panel can (#8790).
+                // Both panels now open the same capped, scrolling way and the page stays put.
+                ScrollView {
+                    if panel == .text { textSettings } else { themeSettings }
+                }
+                #if os(iOS)
+                // The indicator otherwise runs over the switch and the photo picker while scrolling.
+                .scrollIndicators(.hidden)
+                #endif
+                .frame(maxHeight: panelMaxHeight)
             case .listen: NovelReadAloudPanel(model: model, text: colors.text, start: startReading)
             case nil: EmptyView()
             }
             if panel != nil { Divider().opacity(0.5) }
             chapterRow
+            #if os(tvOS)
+            // Apple TV: the speed only while pages turn by themselves, a row of its own; in the bar it squeezed the
+            // buttons' names out.
+            if model.autoAdvance { NovelReaderSpeedControl() }
+            #endif
             HStack(spacing: tabSpacing) {
+                #if !os(tvOS)
                 NovelReaderSpeedControl()
+                #endif
                 tab("contents", L10n.text("Contents"), "list.bullet", selected: false) { showContents = true }
                 tab("text", L10n.text("Text"), "Aa", selected: panel == .text) { toggle(.text) }
                 tab("theme", L10n.text("Theme"), "paintpalette", selected: panel == .theme) { toggle(.theme) }
@@ -1611,21 +1854,54 @@ struct NovelReaderView: View {
                 .accessibilityIdentifier("novel.reader.readAloud")
             }
         }
+        #if os(tvOS)
+        .padding(.horizontal, 28).padding(.vertical, 20)
+        #else
         .padding(.horizontal, 12).padding(.vertical, 16)
+        #endif
         .frame(maxWidth: panelWidth)
         .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
         .padding(.horizontal, 12).padding(.bottom, 6)
+        #if os(iOS)
+        .offset(y: panelDrag)
+        #endif
         .animation(.smooth(duration: 0.25), value: panel)
     }
 
+    #if os(iOS)
+    /// The sheet-style grabber over an open panel: pull it down to close the panel, as a sheet is
+    /// dismissed (#8790). The gesture lives on the grabber alone, so it never fights the panel's
+    /// sliders, toggles or its own scrolling; a short pull springs back.
+    private var panelGrabber: some View {
+        Capsule()
+            .fill(colors.text.opacity(0.35))
+            .frame(width: 40, height: 5)
+            .frame(maxWidth: .infinity, minHeight: 24)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 4)
+                .onChanged { value in panelDrag = max(0, value.translation.height) }
+                .onEnded { value in
+                    if value.translation.height > 80 || value.predictedEndTranslation.height > 160 {
+                        withAnimation(.smooth(duration: 0.25)) { panel = nil; panelDrag = 0 }
+                    } else {
+                        withAnimation(.smooth(duration: 0.25)) { panelDrag = 0 }
+                    }
+                })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L10n.text("Close"))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { withAnimation(.smooth(duration: 0.25)) { panel = nil } }
+    }
+    #endif
+
     #if os(tvOS)
-    private let panelWidth: CGFloat = 1100
+    private let panelWidth: CGFloat = 1500
     private let tabSpacing: CGFloat = 18
-    private let themePanelMaxHeight: CGFloat = 560
+    private let panelMaxHeight: CGFloat = 560
     #else
     private let panelWidth: CGFloat = 560
     private let tabSpacing: CGFloat = 6
-    private let themePanelMaxHeight: CGFloat = 470
+    private let panelMaxHeight: CGFloat = 470
     #endif
 
     private func toggle(_ next: Panel) { withAnimation(.smooth(duration: 0.25)) { panel = panel == next ? nil : next } }
@@ -1822,9 +2098,9 @@ struct NovelReaderView: View {
         // Apple TV: a glass pill with the icon before the word, as the TV app's buttons; focus is the only highlight.
         Button(action: action) {
             HStack(spacing: 12) {
-                if symbol == "Aa" { Text("Aa").font(.system(size: 28, weight: .medium, design: .serif)) }
+                if symbol == "Aa" { Text("Aa").font(.system(size: 28, weight: .medium, design: .serif)).fixedSize() }
                 else { Image(systemName: symbol) }
-                Text(title).lineLimit(1)
+                Text(title).lineLimit(1).fixedSize()
             }
             .font(.callout.weight(.medium))
             .frame(maxWidth: .infinity)
@@ -1851,6 +2127,298 @@ struct NovelReaderView: View {
         .buttonStyle(.plain)
         #endif
     }
+
+    #if os(tvOS)
+    /// Text on Apple TV: the options down the right side as Settings' rows, read from the sofa and reached with the
+    /// remote. Folded into the bar's panel as on the phone, they were more than the screen's height and shrank to a
+    /// size no one could read or move through.
+    private var textSidePanel: some View {
+        let chosen = store.font == .custom && !fonts.hasCustomFont ? NovelFontChoice.system : store.font
+        let offered = NovelFontChoice.allCases.filter { $0 != .custom || fonts.hasCustomFont }
+        let highlight = NovelDialogueHighlight.enabled
+        return sidePanel(L10n.text("Text")) {
+                TVSettingsSection {
+                    sideStepper(L10n.text("Font Size"), value: $store.fontSize, range: NovelStore.fontRange, step: 1, first: true) { "\(Int($0))" }
+                    sideStepper(L10n.text("Line Spacing"), value: $store.lineHeight, range: NovelStore.lineHeightRange, step: 0.05) { String(format: "%.2f", $0) }
+                    sideStepper(L10n.text("Paragraph Spacing"), value: $store.paragraphSpacing, range: NovelStore.paragraphSpacingRange, step: 0.1) {
+                        String(format: "%.1f", $0)
+                    }
+                    sideStepper(L10n.text("Side Margins"), value: $store.margin, range: NovelStore.marginRange, step: marginStep) { "\(Int($0))" }
+                    sideStepper(L10n.text("Top & Bottom"), value: $store.verticalMargin, range: NovelStore.verticalMarginRange, step: marginStep) { "\(Int($0))" }
+                }
+                TVSettingsSection(title: L10n.text("Font")) {
+                    ForEach(offered) { choice in
+                        Button { store.font = choice } label: {
+                            HStack(spacing: 18) {
+                                Text(choice.title).font(choice.font(size: 29)).lineLimit(1)
+                                Spacer(minLength: 24)
+                                if fonts.downloading.contains(choice) { ProgressView() }
+                                if chosen == choice { Image(systemName: "checkmark").font(.system(size: 26, weight: .semibold)) }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                        }
+                        .glassRow()
+                        .accessibilityAddTraits(chosen == choice ? .isSelected : [])
+                    }
+                }
+                TVSettingsSection(title: L10n.text("Chinese Script")) {
+                    ForEach([(NovelScript.original, "Original Text"), (.traditional, "Traditional"), (.simplified, "Simplified")], id: \.0) { script, title in
+                        TVSettingsAction(title: L10n.text(title), value: store.script == script ? "✓" : nil) {
+                            store.script = script
+                            model.reconvert()
+                        }
+                        .accessibilityAddTraits(store.script == script ? .isSelected : [])
+                    }
+                }
+                TVSettingsSection(title: L10n.text("Dialogue Highlight"),
+                                  footer: highlight ? L10n.text("Select a color to change it. Press and hold one to remove it.") : nil) {
+                    TVSettingsToggle(title: L10n.text("Dialogue Highlight"), isOn: Binding(
+                        get: { highlight }, set: { NovelDialogueHighlight.enabled = $0; model.reconvert() }))
+                    if highlight { dialogueColorRows }
+                }
+        }
+    }
+
+    /// Theme on Apple TV, as Text: the appearance, the page themes as rows each showing its colours, and the text and
+    /// page colours that can be set apart from the theme.
+    private var themeSidePanel: some View {
+        let pair = activeTheme.colors(dark: dark)
+        return sidePanel(L10n.text("Theme")) {
+            TVSettingsSection(title: L10n.text("Appearance")) {
+                ForEach(NovelAppearance.allCases) { appearance in
+                    TVSettingsAction(title: appearance.title, value: store.appearance == appearance ? "✓" : nil) { store.appearance = appearance }
+                        .focused($controlFocus, equals: appearance == NovelAppearance.allCases.first ? "side.first" : nil)
+                        .accessibilityAddTraits(store.appearance == appearance ? .isSelected : [])
+                }
+            }
+            // In Automatic the first list is the day's light half and a second picks the dark one (#3230).
+            themeRows(store.appearance == .automatic ? L10n.text("Light Theme") : L10n.text("Theme"),
+                      dark: store.appearance == .automatic ? false : dark, selection: store.theme) { store.theme = $0 }
+            if store.appearance == .automatic {
+                themeRows(L10n.text("Dark Theme"), dark: true, selection: store.darkTheme ?? store.theme) { store.darkTheme = $0 }
+            }
+            TVSettingsSection(title: L10n.text("Text Color")) {
+                ForEach(NovelTextColor.allCases) { choice in
+                    colorChoiceRow(choice.title, text: choice.color ?? pair.text, page: colors.background,
+                                   selected: store.textColor == choice) { store.textColor = choice }
+                }
+            }
+            TVSettingsSection(title: L10n.text("Page Color")) {
+                ForEach(NovelPageColor.allCases) { choice in
+                    colorChoiceRow(choice.title, text: colors.text, page: choice.color ?? pair.background,
+                                   selected: store.pageColor == choice) { store.pageColor = choice }
+                }
+            }
+        }
+    }
+
+    private func themeRows(_ title: String, dark: Bool, selection: NovelTheme, set: @escaping (NovelTheme) -> Void) -> some View {
+        TVSettingsSection(title: title) {
+            ForEach(NovelTheme.allCases) { theme in
+                let swatch = theme.colors(dark: dark)
+                colorChoiceRow(theme.title, text: swatch.text, page: swatch.background, selected: selection == theme) { set(theme) }
+            }
+        }
+    }
+
+    /// A choice drawn as "Aa" in its text colour on its page colour, with a tick on the chosen one.
+    private func colorChoiceRow(_ title: String, text: Color, page: Color, selected: Bool, pick: @escaping () -> Void) -> some View {
+        Button(action: pick) {
+            HStack(spacing: 22) {
+                Text("Aa").font(.system(size: 26, weight: .semibold, design: .serif)).foregroundStyle(text)
+                    .frame(width: 84, height: 52)
+                    .background(page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.2), lineWidth: 1) }
+                Text(title).font(.system(size: 29, weight: .medium)).lineLimit(1)
+                Spacer(minLength: 24)
+                if selected { Image(systemName: "checkmark").font(.system(size: 26, weight: .semibold)) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        }
+        .glassRow()
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// The right side of the screen for a panel's rows, over the page in its own colour.
+    /// Listen as a side panel too: the player's buttons at the TV's size, then speed, sleep timer and voice as Settings
+    /// rows. In the bar its print was the phone's footnotes and its speeds six small pills.
+    private var listenSidePanel: some View {
+        let reading = NovelReadAloud.shared, kokoro = KokoroModel.shared
+        let active = reading.isReading(model)
+        let playing = active && reading.phase != .paused
+        let rates = NovelReadAloud.rates
+        let rateIndex = rates.firstIndex { abs($0 - reading.rate) < 0.01 } ?? 1
+        let timers: [NovelSleepTimer?] = [nil] + [15, 30, 45, 60, 90].map { .minutes($0) } + [.endOfChapter]
+        let timerIndex = timers.firstIndex(of: reading.sleepTimer) ?? 0
+        return sidePanel(L10n.text("Listen")) {
+            VStack(alignment: .leading, spacing: 40) {
+                HStack(spacing: 14) {
+                    Image(systemName: active && reading.phase == .playing ? "waveform" : "headphones")
+                        .symbolEffect(.variableColor.iterative, isActive: active && reading.phase == .playing)
+                    Text(reading.statusText(active: active)).lineLimit(1)
+                    if active, reading.phase == .starting || reading.phase == .buffering { ProgressView() }
+                }
+                .font(.system(size: 29, weight: .medium))
+                HStack(spacing: 28) {
+                    Button { reading.skip(-1) } label: { Image(systemName: "backward.fill") }
+                        .buttonStyle(NovelRoundButtonStyle()).disabled(!active)
+                        .accessibilityLabel(L10n.text("Previous Sentence"))
+                    Button { if active { reading.togglePause() } else { startReading() } } label: {
+                        Image(systemName: playing ? "pause.fill" : "play.fill").contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(NovelRoundButtonStyle(size: 96))
+                    .disabled(reading.waitsForModel)
+                    .focused($controlFocus, equals: "side.first")
+                    .accessibilityLabel(playing ? L10n.text("Pause") : L10n.text("Read Aloud"))
+                    Button { reading.skip(1) } label: { Image(systemName: "forward.fill") }
+                        .buttonStyle(NovelRoundButtonStyle()).disabled(!active)
+                        .accessibilityLabel(L10n.text("Next Sentence"))
+                    if active {
+                        Button { reading.stop() } label: { Image(systemName: "stop.fill") }
+                            .buttonStyle(NovelRoundButtonStyle())
+                            .accessibilityLabel(L10n.text("Stop Reading Aloud"))
+                    }
+                }
+                if let failure = reading.failure {
+                    Text(failure).font(.system(size: 23)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if active, reading.kokoroFailed {
+                    Text(L10n.text("The voice model couldn't run, so the system voice is reading. If memory is short, closing other apps and starting again may help."))
+                        .font(.system(size: 23)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 28)
+            TVSettingsSection {
+                sideStepper(L10n.text("Speed"), value: Binding(get: { Double(rateIndex) }, set: { reading.rate = rates[Int($0)] }),
+                            range: 0...Double(rates.count - 1), step: 1) { NovelReadAloudPanel.rateLabel(rates[Int($0)]) }
+                // One row that steps through the choices: seven rows for a timer outweighed the rest of the panel.
+                TVSettingsAction(title: L10n.text("Sleep Timer"), value: reading.sleepTimer?.title ?? L10n.text("Off")) {
+                    reading.setSleepTimer(timers[(timerIndex + 1) % timers.count])
+                }
+            }
+            if reading.voice.isKokoro, !kokoro.isReady {
+                let progress: Double? = if case .downloading(let done) = kokoro.state { done } else { nil }
+                TVSettingsSection(title: L10n.text("Natural Voice"), footer: {
+                    if case .failed(let message) = kokoro.state { return message }
+                    return L10n.text("Kokoro reads in a natural voice, right on this device. It downloads once (%@).",
+                                     kokoro.downloadSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "388 MB")
+                }()) {
+                    if let progress {
+                        TVSettingsAction(title: L10n.text("Downloading…"), value: progress.formatted(.percent.precision(.fractionLength(0))), busy: true) {
+                            kokoro.cancel(); reading.cancelPending()
+                        }
+                    } else {
+                        TVSettingsAction(title: L10n.text("Download Voice")) { kokoro.download() }
+                    }
+                    TVSettingsAction(title: L10n.text("Use System Voice")) { reading.voice = .system }
+                }
+            }
+            TVSettingsSection(title: L10n.text("Voice")) {
+                let voices = (Kokoro.isAvailable ? NovelVoice.kokoroWomen + NovelVoice.kokoroMen + NovelVoice.kokoroEnglish : [])
+                    + [NovelVoice.system] + (NovelAISpeechSettings.stored != nil ? [NovelVoice.ai] : [])
+                ForEach(voices, id: \.self) { voice in
+                    TVSettingsAction(title: voice.title, value: voice == reading.voice ? "✓" : nil) { reading.voice = voice }
+                        .accessibilityAddTraits(voice == reading.voice ? .isSelected : [])
+                }
+            }
+        }
+        .task { await kokoro.loadSize() }
+        .onAppear { reading.showSettings(for: model.book.id) }
+    }
+
+    private func sidePanel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 44) {
+                Text(title).font(.system(size: 44, weight: .bold)).padding(.leading, 28)
+                    .accessibilityAddTraits(.isHeader)
+                content()
+            }
+            // One colour for every row, as Settings: the page's own text colour on some rows and the system's on the
+            // rest read as two styles.
+            .foregroundStyle(Color.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassRowInsets()
+            .padding(.vertical, 50)
+        }
+        .scrollClipDisabled()
+        .frame(width: 780)
+        .frame(maxHeight: .infinity)
+        .background {
+            // Opaque: the page's lines showed through a nearly opaque panel and crossed its rows.
+            Rectangle().fill(colors.background)
+                .shadow(color: .black.opacity(0.35), radius: 40)
+                .ignoresSafeArea()
+        }
+        .focusSection()
+        .defaultFocus($controlFocus, "side.first")
+    }
+
+    /// Single colour or gradient, then each colour: Select steps it through the palette, press and hold removes it.
+    @ViewBuilder private var dialogueColorRows: some View {
+        let mode = NovelDialogueHighlight.mode
+        TVSettingsAction(title: L10n.text("Mode"), value: L10n.text(mode == .single ? "Single Color" : "Gradient")) {
+            NovelDialogueHighlight.mode = mode == .single ? .gradient : .single
+            model.reconvert()
+        }
+        let palette = NovelDialogueHighlight.colors
+        ForEach(Array(palette.indices), id: \.self) { index in
+            Button {
+                var colors = NovelDialogueHighlight.colors
+                let options = NovelDialogueHighlight.defaultColors
+                colors[index] = options[((options.firstIndex(of: colors[index]) ?? -1) + 1) % options.count]
+                NovelDialogueHighlight.colors = colors
+                model.reconvert()
+            } label: {
+                TVSettingsRowLabel(title: "\(L10n.text("Color")) \(index + 1)") {
+                    if let rgb = NovelDialogueHighlight.rgb(palette[index]) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b)))
+                            .frame(width: 96, height: 44)
+                    }
+                }
+            }
+            .glassRow()
+            .contextMenu {
+                if palette.count > 1 {
+                    Button(role: .destructive) {
+                        var colors = NovelDialogueHighlight.colors
+                        colors.remove(at: index)
+                        NovelDialogueHighlight.colors = colors
+                        model.reconvert()
+                    } label: { Label(L10n.text("Remove"), menuIcon: "trash") }
+                }
+            }
+        }
+        if palette.count < NovelDialogueHighlight.maxColors {
+            TVSettingsAction(title: L10n.text("Add Color")) {
+                var colors = NovelDialogueHighlight.colors
+                colors.append(NovelDialogueHighlight.defaultColors[colors.count % NovelDialogueHighlight.defaultColors.count])
+                NovelDialogueHighlight.colors = colors
+                model.reconvert()
+            }
+        }
+    }
+
+    /// A number as a row: its name, then − and + either side of the value; left and right move between them.
+    private func sideStepper(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, first: Bool = false,
+                             format: @escaping (Double) -> String) -> some View {
+        func set(_ next: Double) { value.wrappedValue = min(range.upperBound, max(range.lowerBound, (next / step).rounded() * step)) }
+        return HStack(spacing: 20) {
+            Text(title).font(.system(size: 29, weight: .medium)).lineLimit(1)
+            Spacer(minLength: 24)
+            Button { set(value.wrappedValue - step) } label: { Image(systemName: "minus") }
+                .buttonStyle(NovelRoundButtonStyle())
+                .accessibilityLabel("\(title), \(L10n.text("Decrease"))")
+            Text(format(value.wrappedValue)).font(.system(size: 31, weight: .semibold).monospacedDigit())
+                .frame(minWidth: 96)
+            Button { set(value.wrappedValue + step) } label: { Image(systemName: "plus") }
+                .buttonStyle(NovelRoundButtonStyle())
+                .focused($controlFocus, equals: first ? "side.first" : nil)
+                .accessibilityLabel("\(title), \(L10n.text("Increase"))")
+        }
+        .padding(.leading, 28).padding(.trailing, 8).padding(.vertical, 6)
+    }
+    #endif
 
     private var textSettings: some View {
         VStack(spacing: 14) {
@@ -1880,13 +2448,32 @@ struct NovelReaderView: View {
                 Text(L10n.text("Simplified")).tag(NovelScript.simplified)
             }
             #if os(iOS)
-            // #1437, #1452: pages curl over as in Books, or slide.
+            // #1437, #1452: pages curl over as in Books, or slide. The five modes share one saved choice;
+            // a menu keeps all of them readable where two segments used to sit.
             if store.pageTurn == .pages {
-                pickerRow(L10n.text("Page Turn"), selection: $store.curl) {
-                    Text(L10n.text("Slide")).tag(false)
-                    Text(L10n.text("Curl")).tag(true)
+                HStack(spacing: 12) {
+                    settingLabel(L10n.text("Page Turn"))
+                    Picker(L10n.text("Page Turn"), selection: $store.turnStyle) {
+                        ForEach(NovelTurnStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                 }
             }
+            #endif
+            #if os(iOS)
+            // #6860, #1765: leave the book with a swipe from the screen's edge. Off until chosen: the same edges turn pages.
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(L10n.text("Swipe from Side Edges to Go Back"), isOn: $store.swipeBack)
+                Toggle(L10n.text("Swipe Up from Bottom Edge to Go Back"), isOn: $store.swipeUpBack)
+                if store.swipeBack || store.swipeUpBack {
+                    Text(L10n.text("Start the drag inside the screen edge. A swipe in the text still turns the page and a vertical drag still scrolls."))
+                        .opacity(0.75).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.caption)
             #endif
             // #3175: taps in the outer zones turn a page; off, a tap only shows the chrome, so a
             // tap near the top or bottom never jumps a page by mistake. Apple TV has no tap zones: the remote turns pages.
@@ -1902,6 +2489,15 @@ struct NovelReaderView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
+            }
+            #endif
+            // #7426: pressing and holding a sentence starts Read Aloud, which a resting finger sets off by
+            // accident. Off, only that trigger goes: the Listen panel still starts it. Apple TV has no press.
+            #if !os(tvOS)
+            HStack(spacing: 12) {
+                settingLabel(L10n.text("Press and Hold to Read Aloud"))
+                Toggle(L10n.text("Press and Hold to Read Aloud"), isOn: $store.longPressReadAloud).labelsHidden()
+                Spacer(minLength: 0)
             }
             #endif
             // Chosen with no custom font on this device, the text is in the system font.
@@ -2466,10 +3062,7 @@ private struct NovelNativeColumn: UIViewRepresentable {
                 for index in heights.count..<rows.count {
                     let line = rows[index]
                     rowIDs[line.id] = index
-                    measuring.attributedText = text(for: line)
-                    let padding = padding(for: line)
-                    let textHeight = measuring.sizeThatFits(CGSize(width: next.width, height: .greatestFiniteMagnitude)).height
-                    let height = max(1, ceil(textHeight + padding.top + padding.bottom))
+                    let height = height(of: line)
                     heights.append(height)
                     next.model.heights[line.id] = height
                 }
@@ -2500,6 +3093,13 @@ private struct NovelNativeColumn: UIViewRepresentable {
                 pending = (index, oldOffset, nil, false)
             }
             applyPending(to: table)
+        }
+
+        private func height(of line: NovelLine) -> CGFloat {
+            measuring.attributedText = text(for: line)
+            let padding = padding(for: line)
+            let textHeight = measuring.sizeThatFits(CGSize(width: column.width, height: .greatestFiniteMagnitude)).height
+            return max(1, ceil(textHeight + padding.top + padding.bottom))
         }
 
         func layoutReady(_ table: UITableView) {
@@ -2536,8 +3136,21 @@ private struct NovelNativeColumn: UIViewRepresentable {
         /// its row kept (#7439).
         private func restorePicture(of line: NovelLine, at path: IndexPath, in table: UITableView) {
             let book = column.model.book
-            guard let file = line.image?.file, NovelIllustrations.cached(book, file: file) == nil,
-                  NovelIllustrations.size(book, file: file) != nil else { return }
+            guard let image = line.image, NovelIllustrations.cached(book, file: image.file) == nil else { return }
+            let file = image.file
+            guard NovelIllustrations.size(book, file: file) != nil else {
+                // Not here when the chapter was laid out: the row grows to the picture once it has come (#3584).
+                guard image.url != nil else { return }
+                Task { [weak self, weak table] in
+                    guard await NovelIllustrations.fetch(book, image) != nil, let self, let table,
+                          rows.indices.contains(path.row), rows[path.row] == line else { return }
+                    let height = height(of: line)
+                    heights[path.row] = height
+                    column.model.heights[line.id] = height
+                    UIView.performWithoutAnimation { table.reloadRows(at: [path], with: .none) }
+                }
+                return
+            }
             Task { [weak self, weak table] in
                 guard let picture = await NovelIllustrations.pictures(book, files: [file])[file], let self, let table,
                       rows.indices.contains(path.row), rows[path.row] == line else { return }
@@ -2698,19 +3311,25 @@ private struct NovelReaderSpeedControl: View {
 
     var body: some View {
         #if os(tvOS)
-        HStack(spacing: 4) {
+        HStack(spacing: 20) {
+            Image(systemName: "speedometer").font(.system(size: 28))
+            Text(L10n.text("Reading Speed")).font(.system(size: 29, weight: .medium))
+            Spacer(minLength: 24)
             Button { store.autoAdvancePagesPerMinute = max(NovelStore.autoAdvanceRange.lowerBound, store.autoAdvancePagesPerMinute - 1) } label: {
-                Image(systemName: "minus").frame(width: 40, height: 40)
+                Image(systemName: "minus")
             }
+            .buttonStyle(NovelRoundButtonStyle())
             .accessibilityLabel(L10n.text("Decrease Reading Speed"))
             Text(L10n.text("%lld pages per minute", Int64(store.autoAdvancePagesPerMinute)))
-                .font(.caption.monospacedDigit())
+                .font(.system(size: 29, weight: .semibold).monospacedDigit())
                 .fixedSize()
             Button { store.autoAdvancePagesPerMinute = min(NovelStore.autoAdvanceRange.upperBound, store.autoAdvancePagesPerMinute + 1) } label: {
-                Image(systemName: "plus").frame(width: 40, height: 40)
+                Image(systemName: "plus")
             }
+            .buttonStyle(NovelRoundButtonStyle())
             .accessibilityLabel(L10n.text("Increase Reading Speed"))
         }
+        .padding(.horizontal, 24)
         #else
         // An icon over its name, as the bar's other controls: alone it was the one button there with no label.
         Button { showsSpeed = true } label: {
@@ -2771,9 +3390,10 @@ struct NovelRoundButtonStyle: ButtonStyle {
             #if os(tvOS)
             // Apple TV: bigger, and white with a dark symbol under focus, as the system's round buttons.
             configuration.label
-                .font(.system(size: 28, weight: .semibold))
+                // 72 unless a larger one is asked for (Listen's play button).
+                .font(.system(size: max(72, size) * 0.39, weight: .semibold))
                 .foregroundStyle(focused ? AnyShapeStyle(Color.black) : AnyShapeStyle(.primary))
-                .frame(width: 72, height: 72)
+                .frame(width: max(72, size), height: max(72, size))
                 .glassSurface(focused ? .regular.tint(.white).interactive() : .regular, in: Circle())
                 .scaleEffect(configuration.isPressed ? 1.05 : focused ? 1.15 : 1)
                 .opacity(enabled ? 1 : 0.35)
@@ -2801,7 +3421,7 @@ private struct NovelReaderContents: View {
     let open: (Int, Double) -> Void
     @State private var store = NovelStore.shared
 
-    private var bookmarks: [NovelBookmark] { store.bookmarks(model.book) }
+    private var bookmarks: [NovelBookmark] { store.bookmarks(model.book, in: model.chapters) }
 
     var body: some View {
         #if os(macOS)
@@ -2827,7 +3447,11 @@ private struct NovelReaderContents: View {
         NavigationStack {
             contentsBody(horizontalPadding: 16)
                 .background(colors.background.ignoresSafeArea())
+                #if !os(tvOS)
+                // Apple TV draws a stack's title dimmed while focus is below it, grey on the page; the switch under it
+                // already names the list.
                 .navigationTitle(showsBookmarks ? L10n.text("Bookmarks") : L10n.text("Contents"))
+                #endif
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
@@ -2902,6 +3526,38 @@ extension NovelReaderContents {
                 .foregroundStyle(colors.text)
                 .frame(maxHeight: .infinity)
         } else {
+            #if os(tvOS)
+            // Settings-style rows: the list's focus turned the page-coloured text pale on white (owner's QA, 12-22).
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(bookmarks) { bookmark in
+                        Button { open(bookmark.chapterIndex, bookmark.position) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 18) {
+                                    Text(bookmark.chapterTitle).font(.system(size: 29, weight: .medium)).lineLimit(1)
+                                    Spacer(minLength: 24)
+                                    Text(bookmark.created, format: .dateTime.month().day()).font(.system(size: 23)).foregroundStyle(.secondary)
+                                }
+                                if !bookmark.excerpt.isEmpty {
+                                    Text(bookmark.excerpt).font(.system(size: 23)).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .glassRow()
+                        .accessibilityIdentifier("novel.reader.bookmark." + bookmark.id.uuidString)
+                        .contextMenu {
+                            Button(role: .destructive) { store.removeBookmark(bookmark.id, from: model.book) } label: {
+                                Label(L10n.text("Remove Bookmark"), menuIcon: "trash")
+                            }
+                        }
+                    }
+                }
+                .glassRowInsets()
+                .padding(.horizontal, 40)
+            }
+            .scrollClipDisabled()
+            #else
             List {
                 ForEach(bookmarks) { bookmark in
                     Button { open(bookmark.chapterIndex, bookmark.position) } label: {
@@ -2937,6 +3593,20 @@ extension NovelReaderContents {
             #if !os(tvOS)
             .scrollContentBackground(.hidden)
             #endif
+            #endif
         }
+    }
+}
+
+extension View {
+    /// A sheet, or on Apple TV a full-screen cover: a tvOS sheet is a card in the middle of the screen, too small for a
+    /// list read across a room.
+    @ViewBuilder func tvFullScreen<Content: View>(isPresented: Binding<Bool>, onDismiss: (() -> Void)? = nil,
+                                                  @ViewBuilder content: @escaping () -> Content) -> some View {
+        #if os(tvOS)
+        fullScreenCover(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        #else
+        sheet(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        #endif
     }
 }

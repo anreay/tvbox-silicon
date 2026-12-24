@@ -5,19 +5,38 @@ import Testing
 import UniformTypeIdentifiers
 @testable import TVCore
 
-/// Standard maps left to previous/right to next; left-handed reverses both outer regions.
+/// Standard maps left to previous/right to next; left-handed reverses both outer regions;
+/// both-sides-next turns forward from either side (#8684, #7644) and leaves the centre quiet.
 @Test func novelTapTurnModes() {
     let size = CGSize(width: 400, height: 800)
-    let left = CGPoint(x: 100, y: 400)
-    let right = CGPoint(x: 300, y: 400)
+    let left = CGPoint(x: 100, y: 100)
+    let right = CGPoint(x: 300, y: 100)
     let middle = CGPoint(x: 200, y: 400)
+    #expect(NovelTapTurnHitTest.wakesMenu(location: middle, size: size))
+    for point in [left, right, CGPoint(x: 200, y: 100), CGPoint(x: 40, y: 400), CGPoint(x: 200, y: 700)] {
+        #expect(!NovelTapTurnHitTest.wakesMenu(location: point, size: size))
+    }
 
     #expect(NovelTapTurnHitTest.pagedDirection(location: left, size: size, mode: .standard) == .previous)
     #expect(NovelTapTurnHitTest.pagedDirection(location: right, size: size, mode: .standard) == .next)
     #expect(NovelTapTurnHitTest.pagedDirection(location: left, size: size, mode: .leftHanded) == .next)
     #expect(NovelTapTurnHitTest.pagedDirection(location: right, size: size, mode: .leftHanded) == .previous)
+    #expect(NovelTapTurnHitTest.pagedDirection(location: left, size: size, mode: .bothSidesNext) == .next)
+    #expect(NovelTapTurnHitTest.pagedDirection(location: right, size: size, mode: .bothSidesNext) == .next)
+    #expect(NovelTapTurnHitTest.pagedDirection(location: middle, size: size, mode: .bothSidesNext) == nil)
+    #expect(NovelTapTurnMode(rawValue: "both-sides-next") == .bothSidesNext)
+    #expect(NovelTapTurnMode.allCases.count == 3)
     #expect(NovelTapTurnHitTest.pagedDirection(location: middle, size: size, mode: .standard) == nil)
+    #expect(NovelTapTurnHitTest.pagedDirection(location: CGPoint(x: 40, y: 400), size: size, mode: .standard) == .previous)
+    #expect(NovelTapTurnHitTest.pagedDirection(location: CGPoint(x: 360, y: 400), size: size, mode: .standard) == .next)
     #expect(NovelTapTurnHitTest.pagedDirection(location: right, size: .zero, mode: .standard) == nil)
+
+    #expect(NovelTapTurnHitTest.scrollDirection(location: CGPoint(x: 40, y: 100), size: size) == .previous)
+    #expect(NovelTapTurnHitTest.scrollDirection(location: CGPoint(x: 360, y: 700), size: size) == .next)
+    #expect(NovelTapTurnHitTest.scrollDirection(location: CGPoint(x: 200, y: 100), size: size) == .previous)
+    #expect(NovelTapTurnHitTest.scrollDirection(location: CGPoint(x: 200, y: 700), size: size) == .next)
+    #expect(NovelTapTurnHitTest.scrollDirection(location: middle, size: size) == nil)
+    #expect(NovelTapTurnHitTest.scrollDirection(location: middle, size: .zero) == nil)
 }
 
 /// The curl reader keeps a double-sided leaf. With the edge spine UIKit takes the front alone when the page is

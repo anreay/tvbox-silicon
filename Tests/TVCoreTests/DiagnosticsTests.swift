@@ -56,7 +56,8 @@ import Testing
 @Test func scriptSyntaxErrorsStayReadableAfterRedaction() {
     let message = "source=咕咕 code=script_error SyntaxError: unexpected token: '<' at line 1"
     #expect(Diagnostics.redact(message) == message)
-    for secret in ["token: abc123", "x-token=abc123", #""token": "abc123""#, "access token: abc123", "Token= abc123"] {
+    for secret in ["token: abc123", "x-token=abc123", #""token": "abc123""#, "access token: abc123", "Token= abc123",
+                   "openAppId=1, openAppSecret=abc123", "verify() - e189AccessToken=abc123", "session-cookie: abc123"] {
         #expect(!Diagnostics.redact(secret).contains("abc123"))
     }
 }
@@ -171,22 +172,26 @@ import Testing
     #!/bin/sh
     mkdir -p responses
     echo '{"ready":true}' > ready.json
+    # The first five calls are answered only once all five are in: sent one after another, they would never be.
+    count=0; held=""
     while IFS= read -r line; do
       id=$(printf '%s' "$line" | sed 's/.*"id":"\\([^"]*\\)".*/\\1/')
       case "$line" in *never*) continue;; esac
-      ( sleep 1; printf '{"result":"%s"}' "$id" > "responses/$id.tmp"; mv "responses/$id.tmp" "responses/$id.json" ) &
+      count=$((count + 1)); held="$held $id"
+      [ "$count" -lt 5 ] && continue
+      for id in $held; do
+        printf '{"result":"%s"}' "$id" > "responses/$id.tmp"; mv "responses/$id.tmp" "responses/$id.json"
+      done
+      held=""
     done
-    wait
     """.utf8).write(to: executable)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-    let process = try LocalJarProcess(host: root, job: job, request: job.appendingPathComponent("request.json"), cacheRoot: root, profile: root.appendingPathComponent("profile"), context: "test bundle", timeout: 3, runtime: .javascript, concurrent: true)
+    let process = try LocalJarProcess(host: root, job: job, request: job.appendingPathComponent("request.json"), cacheRoot: root, profile: root.appendingPathComponent("profile"), context: "test bundle", timeout: 5, runtime: .javascript, concurrent: true)
     defer { process.stop() }
-    let started = ContinuousClock.now
     try await withThrowingTaskGroup(of: String?.self) { group in
         for n in 0..<5 { group.addTask { try await process.request(["wd": "q\(n)"], trace: "t\(n)")["result"]?.string } }
         for try await answer in group { #expect(answer?.isEmpty == false) }
     }
-    #expect(started.duration(to: .now) < .seconds(3))
     // The bundle keeps answering its other calls while one waits on a site that never answers.
     let lost = Task { try await process.request(["wd": "never"], trace: "never") }
     for n in 0..<4 { _ = try await process.request(["wd": "more\(n)"], trace: "more\(n)") }

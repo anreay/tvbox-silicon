@@ -7,6 +7,8 @@ import CryptoKit
 private func nativePluginRequest(_ resources: UnsafePointer<CChar>, _ request: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("TVAppleRuntimeTrimIfStarted")
 private func nativePluginTrimIfStarted(_ resources: UnsafePointer<CChar>)
+@_silgen_name("TVAppleRuntimeRecoverListenersIfStarted")
+private func nativePluginRecoverListenersIfStarted(_ resources: UnsafePointer<CChar>)
 #endif
 
 /// One JVM per app, shared by every plugin source: sources from one archive share a runtime
@@ -22,11 +24,16 @@ public actor EmbeddedJarHost {
         #if os(macOS)
         PluginProcess.available
         #else
-        Bundle.main.url(forResource: "host", withExtension: "jar", subdirectory: "JavaHost") != nil
+        bundled
         #endif
     }
+    #if !os(macOS)
+    /// Looked up once: it ships with the app. A search asks for every source, on the main thread, and looking on disk
+    /// hundreds of times froze the screen for a second.
+    private static let bundled = Bundle.main.url(forResource: "host", withExtension: "jar", subdirectory: "JavaHost") != nil
+    #endif
     #if os(macOS)
-    private let worker = SerializedPluginWorker(searchTimeout: 90, width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
+    private let worker = SerializedPluginWorker(searchTimeout: 90, interactiveTimeout: 180, maximumWaiting: 12, width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
         _ = PluginProcess.shared.call(resources: resources, json: EmbeddedJarHost.cancelCommand(id))
     }) { resources, json in
         PluginProcess.shared.call(resources: resources, json: json)
@@ -34,7 +41,7 @@ public actor EmbeddedJarHost {
     /// New cloud-drive cookies apply to spiders created afterwards; restart so every source rereads them.
     public func reloadCloudAccounts() { PluginProcess.shared.restart() }
     #else
-    private let worker = SerializedPluginWorker(searchTimeout: 90, width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
+    private let worker = SerializedPluginWorker(searchTimeout: 90, interactiveTimeout: 180, maximumWaiting: 12, width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
         resources.withCString { resources in
             EmbeddedJarHost.cancelCommand(id).withCString { command in free(nativePluginRequest(resources, command)) }
         }
@@ -58,6 +65,15 @@ public actor EmbeddedJarHost {
         #if !os(macOS)
         guard available, let resources = Bundle.main.resourcePath else { return }
         resources.withCString { nativePluginTrimIfStarted($0) }
+        #endif
+    }
+
+    /// Rebuilds plugin and host proxy listeners after the app returns to the foreground, when the
+    /// runtime is already running. Suspension can invalidate the sockets without stopping the JVM.
+    public nonisolated static func recoverListenersIfStarted() {
+        #if !os(macOS)
+        guard available, let resources = Bundle.main.resourcePath else { return }
+        resources.withCString { nativePluginRecoverListenersIfStarted($0) }
         #endif
     }
 
@@ -151,7 +167,7 @@ public actor EmbeddedJarHost {
             progress?.report(stage, received: received, expected: expected)
         }
         try Task.checkCancellation()
-        try Self.refuseWebPage(data)
+        try Self.refuseNonArchive(data)
         progress?.report(.verifying)
         let (digest, jar) = try Self.store(data)
         let key = profileKey + "-" + digest
@@ -235,21 +251,52 @@ public actor EmbeddedJarHost {
     }
 
     /// Dead or blocked plugin hosts answer with a web page; the archive reader would only say "zip END header not found".
-    static func refuseWebPage(_ data: Data) throws {
+    static func refuseNonArchive(_ data: Data) throws {
         let start = String(decoding: data.prefix(256), as: UTF8.self).lowercased()
         if start.contains("<!doctype") || start.contains("<html") {
-            throw TVError.unsupported(L10n.text("The plugin download returned a web page instead of a plugin. Its host may be offline."))
+            throw PluginIncompatible(message: L10n.text("The plugin download returned a web page instead of a plugin. Its host may be offline."))
+        }
+        // An error text or a download cut short. `PluginIncompatible`, so another archive of the subscription is tried.
+        if !PluginDownloads.isArchive(data) {
+            throw PluginIncompatible(message: L10n.text("The plugin download isn't a plugin package. Its host may be offline."))
         }
     }
 
+    /// The archives `store` already read back and checked in this run, by their file's path. A request for any source of
+    /// an archive stores it again, and each time read the whole file back and hashed it a second time. Once the file has
+    /// matched, it is trusted for as long as it is still there with the same size and modification date: the file is named
+    /// by its content's digest and only ever written whole, atomically, so any other change shows in one of the two.
+    private final class VerifiedArchives: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [String: Date] = [:]
+        private func modified(_ jar: URL, size: Int) -> Date? {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: jar.path),
+                  (attributes[.size] as? NSNumber)?.intValue == size else { return nil }
+            return attributes[.modificationDate] as? Date
+        }
+        func contains(_ jar: URL, size: Int) -> Bool {
+            guard let date = modified(jar, size: size) else { return false }
+            return lock.withLock { seen[jar.path] == date }
+        }
+        func note(_ jar: URL, size: Int) {
+            guard let date = modified(jar, size: size) else { return }
+            lock.withLock { seen[jar.path] = date }
+        }
+    }
+    private static let verifiedArchives = VerifiedArchives()
+
     /// Keeps a downloaded archive as Jars/<SHA-256>.jar, where the host reads it.
-    static func store(_ data: Data) throws -> (digest: String, file: URL) {
+    static func store(_ data: Data, in root: URL = storageRoot) throws -> (digest: String, file: URL) {
         let digest = PluginChecksum.sha256(data)
-        let archives = storageRoot.appendingPathComponent("Jars", isDirectory: true)
+        PreparedPlugins.shared.use(digest)
+        let archives = root.appendingPathComponent("Jars", isDirectory: true)
         try FileManager.default.createDirectory(at: archives, withIntermediateDirectories: true)
         let jar = archives.appendingPathComponent(digest + ".jar")
-        if (try? Data(contentsOf: jar)).map(PluginChecksum.sha256) != digest {
-            try data.write(to: jar, options: .atomic)
+        if !verifiedArchives.contains(jar, size: data.count) {
+            if (try? Data(contentsOf: jar)).map(PluginChecksum.sha256) != digest {
+                try data.write(to: jar, options: .atomic)
+            }
+            verifiedArchives.note(jar, size: data.count)
         }
         return (digest, jar)
     }
@@ -271,7 +318,7 @@ public actor EmbeddedJarHost {
                       isDone: @Sendable (String) -> Bool) async throws -> ConversionBatch {
         guard Self.available, let resources = Bundle.main.resourcePath else { throw TVError.unsupported("The on-device plugin runtime is missing from this build.") }
         let data = try await PluginDownloads.shared.data(at: jarURL, http: http)
-        try Self.refuseWebPage(data)
+        try Self.refuseNonArchive(data)
         let (digest, jar) = try Self.store(data)
         if isDone(digest) { return ConversionBatch(digest: digest, skipped: true) }
         let input: [String: JSONValue] = [

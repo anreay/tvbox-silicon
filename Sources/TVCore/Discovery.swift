@@ -85,10 +85,16 @@ public struct SearchSourceActivity: Identifiable, Sendable {
 }
 
 public enum GlobalSearch {
+    /// How many sources the app answers itself (CMS APIs) are asked at once. Each is one small web request that waits on
+    /// its site: at 4, a few dead sites held the whole lane until they timed out, so a long list of them ran quickly to
+    /// about 60% and then crawled (#8582).
+    public static let apiWidth = 12
+
     /// Searches each source once and publishes each answer as it comes. `concurrency` is the width of the lane of
-    /// sources the app answers itself (CMS APIs); plugin runtimes use `SearchWidths`.
+    /// sources the app answers itself; plugin runtimes use `SearchWidths`. `limits`: each source has
+    /// `perSource` to answer (#4925, Discover's title page); nil, as long as it takes.
     public static func search(sites: [Site], origin: URL, jarURL: URL?, query: String,
-                              http: HTTPClient = HTTPClient(), concurrency: Int = 4,
+                              http: HTTPClient = HTTPClient(), concurrency: Int = apiWidth, limits: SearchLimits? = nil,
                               onStart: @escaping @Sendable (Site) async -> Void = { _ in },
                               onResult: @escaping @Sendable (SearchSourceResult) async -> Void) async {
         // #1364: sources match against simplified-Chinese catalogues, so a Traditional keyword misses titles they
@@ -96,6 +102,9 @@ public enum GlobalSearch {
         // history; later pages (`loadMore`) use the same keyword.
         let keyword = SearchModel.sourceKeyword(query)
         guard !keyword.isEmpty else { return }
+        // While the search runs, Cloudflare checks its sources trigger stay out of sight (#8126): they pass
+        // silently or that source fails this search, instead of each site's human check coming forward in turn.
+        await CloudflareRelay.shared.searchBegan()
         var seen = Set<String>()
         let eligible = sites.filter { $0.searchable && $0.canBrowse(jarURL: jarURL) && seen.insert($0.id).inserted }
         let began = ContinuousClock.now
@@ -109,28 +118,30 @@ public enum GlobalSearch {
         let nodeWidth = SearchWidths.width(.node), java = SearchWidths.width(.java)
         Diagnostics.shared.record(.debug, "search", "widths python=\(python) javascript=\(javascript) node=\(nodeWidth) java=\(java)")
         async let plugins: Void = run(eligible.filter { $0.preferredRuntime == .jar }, concurrency: java, origin: origin, jarURL: jarURL,
-                                      keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+                                      keyword: keyword, http: http, limits: limits, onStart: onStart, onResult: onResult)
         // CatPawOpen sources answer from Node, whose calls wait on the sites: a lane of their own (#3788).
         let node = eligible.filter { $0.runsOnNode }
         let onNode = Set(node.map(\.id))
         async let catPaw: Void = run(node, concurrency: nodeWidth, origin: origin, jarURL: jarURL,
-                                     keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+                                     keyword: keyword, http: http, limits: limits, onStart: onStart, onResult: onResult)
         async let pythons: Void = run(eligible.filter { $0.preferredRuntime == .python }, concurrency: python,
-                                     origin: origin, jarURL: jarURL, keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+                                     origin: origin, jarURL: jarURL, keyword: keyword, http: http, limits: limits, onStart: onStart, onResult: onResult)
         async let scripts: Void = run(eligible.filter { $0.preferredRuntime == .javascript && !onNode.contains($0.id) }, concurrency: javascript,
-                                      origin: origin, jarURL: jarURL, keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+                                      origin: origin, jarURL: jarURL, keyword: keyword, http: http, limits: limits, onStart: onStart, onResult: onResult)
         await run(eligible.filter(\.native), concurrency: concurrency, origin: origin, jarURL: jarURL,
-                  keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+                  keyword: keyword, http: http, limits: limits, onStart: onStart, onResult: onResult)
         await scripts
         await pythons
         await catPaw
         await plugins
         #else
-        await run(eligible, concurrency: concurrency, origin: origin, jarURL: jarURL, keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+        await run(eligible, concurrency: concurrency, origin: origin, jarURL: jarURL, keyword: keyword, http: http, limits: limits, onStart: onStart, onResult: onResult)
         #endif
+        await CloudflareRelay.shared.searchEnded()
     }
 
     private static func run(_ eligible: [Site], concurrency: Int, origin: URL, jarURL: URL?, keyword: String, http: HTTPClient,
+                            limits: SearchLimits? = nil,
                             onStart: @escaping @Sendable (Site) async -> Void,
                             onResult: @escaping @Sendable (SearchSourceResult) async -> Void) async {
         guard !eligible.isEmpty else { return }
@@ -142,8 +153,18 @@ public enum GlobalSearch {
                     do {
                         try Task.checkCancellation()
                         await onStart(site)
-                        let page = try await CatalogClient(site: site, origin: origin, http: http, jarURL: jarURL)
-                            .list(category: nil, query: keyword, page: 1)
+                        let ask: @Sendable () async throws -> CatalogPage = {
+                            try await CatalogClient(site: site, origin: origin, http: http, jarURL: jarURL)
+                                .list(category: nil, query: keyword, page: 1)
+                        }
+                        // With a time limit, a source that hasn't answered by then is cancelled and reported as
+                        // not answering in time; the lane moves on to the next source (#4925).
+                        let page: CatalogPage
+                        if let limit = limits?.deadline(for: site) {
+                            page = try await SearchDeadline.run(within: limit, ask)
+                        } else {
+                            page = try await ask()
+                        }
                         Diagnostics.shared.record(.debug, "search", "source=\(site.key) ok videos=\(page.videos.count) elapsed=\(started.duration(to: .now))")
                         return SearchSourceResult(site: site, page: page, error: nil)
                     } catch {

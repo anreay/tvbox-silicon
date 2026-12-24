@@ -14,6 +14,25 @@ struct LocalFoldersTests {
         return root
     }
 
+    /// Kept as a folder by an older version: it lists itself, instead of "Not a directory" each time it is opened.
+    @Test func aFileKeptAsAFolderStillOpens() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mkv")
+        try Data([1, 2, 3]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let kept = LocalFolder(name: url.lastPathComponent, path: url.path, bookmark: try LocalFolders.bookmarkData(url))
+        let files = try await LocalFolders.list(kept, path: "/")
+        #expect(files.map(\.name) == [url.lastPathComponent])
+        #expect(files.first?.isFolder == false && files.first?.size == 3)
+        let stream = try await LocalFolders.stream(kept, path: "/" + url.lastPathComponent, name: url.lastPathComponent)
+        #expect(stream.lastPathComponent == url.lastPathComponent)
+    }
+
+    @Test func aFullDiskNamesOnlyWhatIsFree() {
+        #expect(!TransferError.noSpace(needed: 0, available: 5_000_000).localizedDescription.contains("%@"))
+        #expect(TransferError.noSpace(needed: 0, available: 5_000_000).localizedDescription
+            != TransferError.noSpace(needed: 1, available: 5_000_000).localizedDescription)
+    }
+
     @Test func aFolderListsAsTheOtherDrivesDo() throws {
         let root = try makeFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -23,6 +42,15 @@ struct LocalFoldersTests {
         #expect(files[0].isFolder && !files[1].isFolder && files[1].size == 1)
         let season = try LocalFolders.list(root, path: "/Season 1")
         #expect(season.map(\.id) == ["/Season 1/S01E01.mkv"])
+    }
+
+    @Test func aPickedFileIsNotTakenForAFolder() throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // By the disk, whichever way the address is written.
+        #expect(LocalFolders.isFolder(URL(filePath: root.path)))
+        #expect(LocalFolders.isFolder(URL(filePath: root.path + "/Season 1", directoryHint: .notDirectory)))
+        #expect(!LocalFolders.isFolder(root.appending(path: "E2.mkv")))
     }
 
     @Test func aPathNeverLeavesItsFolder() {

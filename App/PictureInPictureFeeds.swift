@@ -45,10 +45,15 @@ import UIKit
     var onSourceChange: (() -> Void)?
     /// The window is about to open on this feed (or the player's button is about to open it).
     func willStart() {}
+    /// The app is leaving and the window may open on its own: as `willStart`, with a picture in the layer on return.
+    /// `player` is the layer on screen.
+    func leave(showing player: AVPlayerLayer?) { willStart() }
     /// The layer has a picture the window can open on.
     var hasPicture: Bool { true }
     /// The window closed, or never opened.
     func didStop() {}
+    /// The window starts on its way back into the app.
+    func willStop() {}
     /// Reads play, pause and the length again.
     func playbackChanged() {}
 
@@ -245,6 +250,7 @@ import UIKit
     override func willStart() {
         guard !running, let session else { return }
         running = true
+        setHidden(false)
         let player = session.player
         // AVPlayer keeps decoding in the background only for its own layer's window; this window shows another layer.
         policy = player.audiovisualBackgroundPlaybackPolicy
@@ -263,9 +269,40 @@ import UIKit
         Diagnostics.shared.record(.info, "player", "Picture in Picture overlays on danmaku=\(showsDanmaku)")
     }
 
+    /// The window opens within a tenth of a second of the app leaving, and an output only just added to the item has no
+    /// frame by then: iOS refused the window and it took two or three tries (#8359, #8636). The frame on screen goes
+    /// first, and the video follows.
+    override func leave(showing player: AVPlayerLayer?) {
+        willStart()
+        guard running, !painter.drewFrame, let item = session?.player.currentItem else { return }
+        guard let shown = player?.displayedPixelBuffer() else {
+            Diagnostics.shared.record(.info, "player", "Picture in Picture has no frame on screen to open on")
+            return
+        }
+        painter.open(on: shown, at: item.currentTime())
+    }
+
+    /// While the window is up iOS puts a large Picture in Picture symbol in this layer, and fades it out only once the
+    /// window has landed: it flashed over the video (#8859). iOS fades what the layer showed before the window closed, so
+    /// it has to be out of sight by then. Nothing is lost, the player's own picture is under it.
+    override func willStop() { setHidden(true) }
+
+    private func setHidden(_ hidden: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = hidden ? 0 : 1
+        CATransaction.commit()
+    }
+
     override func didStop() {
         guard running else { return }
         running = false
+        // Back once the fade (0.3 s) is over: the layer is empty then, and ready for the next window.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !running else { return }
+            setHidden(false)
+        }
         painter.stop()
         follow(nil)
         if let jumps { NotificationCenter.default.removeObserver(jumps); self.jumps = nil }
@@ -276,7 +313,7 @@ import UIKit
 
     /// Takes the frames of `item` (nil: none).
     private func follow(_ item: AVPlayerItem?) {
-        if let old = self.item, let output { old.remove(output) }
+        if let old = self.item, let output { old.keepingPlace { old.remove(output) } }
         self.item = item
         output = nil
         painter.setOutput(nil)
@@ -286,7 +323,7 @@ import UIKit
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: String](),
         ])
-        item.add(made)
+        item.keepingPlace { item.add(made) }
         output = made
         // The layer's clock is the item's: frames carry the item's time, pause and seek with it, and the window's time
         // bar reads it. One clock for the feed, pointed at each item in turn.
@@ -422,6 +459,17 @@ private final class OverlayPainter: @unchecked Sendable {
             timer.setEventHandler { [weak self] in self?.tick() }
             timer.resume()
             self.timer = timer
+        }
+    }
+
+    /// Puts a first frame in the layer before returning.
+    func open(on source: CVPixelBuffer, at time: CMTime) {
+        nonisolated(unsafe) let source = source
+        queue.sync {
+            guard !drewFrame else { return }
+            // Flushed here, or the next tick would drop this frame before it shows.
+            if lock.withLock({ defer { flushes = false }; return flushes }) { renderer.flush() }
+            draw(source, at: time, immediately: true)
         }
     }
 

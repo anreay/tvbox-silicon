@@ -1,6 +1,6 @@
 import Foundation
 
-public struct Category: Identifiable, Sendable {
+public struct Category: Identifiable, Sendable, Codable {
     public let id: String
     public let name: String
     /// The source's filters for this category (TVBox `filters`), such as 类型, 地区 or 年份, in its order.
@@ -24,8 +24,8 @@ extension Category {
 
 /// One of a category's filters: a group of values (TVBox `{key, name, init, value: [{n, v}]}`) of which the chosen one
 /// goes to the source's category request in `extend`, under `key`.
-public struct CategoryFilter: Identifiable, Hashable, Sendable {
-    public struct Option: Hashable, Sendable {
+public struct CategoryFilter: Identifiable, Hashable, Sendable, Codable {
+    public struct Option: Hashable, Sendable, Codable {
         public let name: String
         public let value: String
         public init(name: String, value: String) { self.name = name; self.value = value }
@@ -470,6 +470,10 @@ public struct CatalogClient: Sendable {
         try await EmbeddedJarHost.shared.warm(site: site, jarURL: plugin, http: http, configurationOrigin: origin)
     }
 
+    /// A feed script's answer (`FeedScript`), from the runtime a video source's would come from. It isn't one of the
+    /// viewer's video sources, so nothing is recorded about its health.
+    func scriptAnswer(_ params: [String: String]) async throws -> [String: JSONValue] { try await perform(params) }
+
     /// A Python or JavaScript source reads drive sign-ins through `ENV`, and gets only those its subscription was
     /// allowed (`DriveAccess`). When it read one the viewer hasn't answered for, the viewer is asked; once allowed,
     /// the call runs again with the sign-in, once.
@@ -912,6 +916,11 @@ public struct CatalogClient: Sendable {
     private func playResolved(_ plan: PlaybackPlan, choice: PlaybackChoice) async throws -> Channel {
         let address = Self.unwrapPluginProxy(choice.address)
         if address.lowercased().hasPrefix("magnet:") { throw TVError.unsupported(L10n.text("This source returned a magnet link. Torrent playback is not supported.")) }
+        // A JavaScript source's own proxy address: its script answers with the playlist (SpiderPlayback).
+        if answersOwnProxy, let url = try? WebAddress.resolve(LoopbackPlaylist.normalize(address)), SpiderProxy.handles(url) {
+            return Channel(name: choice.name, group: plan.group, url: try await SpiderPlayback.shared.open(url, siteKey: site.sourceKey),
+                           headers: plan.headers, subtitles: plan.subtitles, skips: plan.skips)
+        }
         if Self.isPluginProxy(address), !Self.servesOwnProxy(address, catPaw: site.isCatPawOpen) {
             // A Bili JAR spider's proxy id: Yingxia's own Bilibili source plays the same video.
             if let id = Self.bilibiliProxyID(address), let bilibili = CloudSources.site(where: \.isBilibili) {

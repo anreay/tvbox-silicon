@@ -42,6 +42,23 @@ enum DiscoverLayout {
     static let captionHeight: CGFloat = 46
     static func heroHeight(_ width: CGFloat) -> CGFloat { width < 600 ? width * 1.5 : min(720, width * 0.65) }
     #endif
+    #if !os(tvOS)
+    /// The Mac, and an iPad in landscape: the hero's words stand at the picture's lower leading corner and leave its subject
+    /// clear. A phone and an iPad in portrait centre them under it.
+    static func heroLeads(_ page: CGSize) -> Bool {
+        #if os(macOS)
+        page.width >= 600
+        #else
+        UIDevice.current.userInterfaceIdiom == .pad && page.width >= 700 && page.width > page.height
+        #endif
+    }
+    /// How far down the page the hero's words and dots reach. Where they lead, the first row begins in view, over the
+    /// picture's fading foot; the picture itself keeps `heroHeight`.
+    static func heroWords(_ page: CGSize) -> CGFloat {
+        let full = heroHeight(page.width)
+        return heroLeads(page) ? min(full, max(400, page.height * 0.7)) : full
+    }
+    #endif
     /// Where a rail's arrows sit: the middle of its covers, a poster's, a wide card's or a face's.
     static var posterMiddle: CGFloat { posterWidth * 0.75 }
     static var landscapeMiddle: CGFloat { (landscapeWidth * 9 / 32).rounded() }
@@ -549,9 +566,9 @@ struct DiscoverTVSearchView: View {
     private enum Field: Hashable { case query }
     @State private var model = DiscoverSearchModel()
     @State private var query = ""
-    @State private var filter: TMDBCatalog.Filter?
+    /// Opens with the filters the last search was left with, in this profile (#6173).
+    @State private var filter: TMDBCatalog.Filter? = DiscoverSearchMemory.filter(in: Profiles.shared.currentDefaults)
     @State private var expanded: TMDBCatalog.SearchKind?
-    @State private var keywordsShown = false
     @State private var revision = 0
     @FocusState private var focus: Field?
     private var keyword: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -590,11 +607,8 @@ struct DiscoverTVSearchView: View {
         .ignoresSafeArea(edges: .horizontal)
         .defaultFocus($focus, .query)
         .onChange(of: query) { _, value in if value.count > 100 { query = String(value.prefix(100)) } }
-        .onChange(of: filter) { _, _ in expanded = nil }
+        .onChange(of: filter) { _, value in expanded = nil; DiscoverSearchMemory.save(value, in: Profiles.shared.currentDefaults) }
         .task(id: request) { await model.load(request) }
-        .sheet(isPresented: $keywordsShown) {
-            DiscoverSearchFilters(filter: Binding(get: { current }, set: { filter = $0 }), section: .keywords).frame(width: 900)
-        }
     }
 
     // MARK: Filters
@@ -659,9 +673,14 @@ struct DiscoverTVSearchView: View {
                         }
                     }
                 }
-                Button(DiscoverFilterSection.keywords.chipTitle(filter)) { keywordsShown = true }
-                    .buttonStyle(DiscoverTVChipStyle(active: !current.keywords.isEmpty))
-                    .accessibilityIdentifier("discover.filter.section.keywords")
+                RouteLink {
+                    DiscoverSearchFilters(filter: Binding(get: { current }, set: { filter = $0 }), section: .keywords)
+                        .frame(width: 900)
+                } label: {
+                    Text(DiscoverFilterSection.keywords.chipTitle(filter))
+                }
+                .buttonStyle(DiscoverTVChipStyle(active: !current.keywords.isEmpty))
+                .accessibilityIdentifier("discover.filter.section.keywords")
                 if filter != nil {
                     Button { filter = nil } label: { Label(L10n.text("Reset Filters"), systemImage: "xmark") }
                         .buttonStyle(DiscoverTVChipStyle(active: false))
