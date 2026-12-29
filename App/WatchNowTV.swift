@@ -7,6 +7,7 @@ import TVCore
 /// move down with them.
 struct WatchNowTVPage: View {
     @Environment(Store.self) private var store
+    @StoredSetting(HomeHeroPosterPreference.key) private var showsHomeHeroPoster = HomeHeroPosterPreference.standard
     let config: Subscription
     let sections: Set<HomeSection>
     @State private var hero = WatchNowHeroState()
@@ -21,12 +22,17 @@ struct WatchNowTVPage: View {
         GeometryReader { proxy in
             let heroHeight = DiscoverLayout.heroHeight(proxy.size.width)
             let entries = upNext
+            let showHero = showsHomeHeroPoster && !entries.isEmpty
             ZStack(alignment: .top) {
-                WatchNowTVBackdrop(state: hero, width: proxy.size.width, height: heroHeight)
+                if showHero {
+                    WatchNowTVBackdrop(state: hero, width: proxy.size.width, height: heroHeight)
+                } else {
+                    DiscoverBackdrop(paint: nil, width: proxy.size.width, heroHeight: heroHeight, scrollY: 0, trailer: nil, playsTrailer: false)
+                }
                 ScrollViewReader { reader in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 30) {
-                            if !entries.isEmpty {
+                            if showHero {
                                 WatchNowTVHero(entries: entries, state: hero).frame(width: proxy.size.width, height: heroHeight)
                             }
                             // A holiday's greeting and picks lead the rows while it lasts.
@@ -35,7 +41,7 @@ struct WatchNowTVPage: View {
                         }
                         // Without the hero (nothing watched yet) the first row would sit under the sidebar's Watch Now
                         // pill, as on Discover.
-                        .padding(.top, entries.isEmpty ? 150 : 0)
+                        .padding(.top, showHero ? 0 : 150)
                         .padding(.bottom, 60)
                         // As Discover (#3412): the geometry reader only on tvOS 17, where there is no onScrollGeometryChange.
                         .modifier(DiscoverScrollReader(space: "watchNowScroll"))
@@ -54,7 +60,9 @@ struct WatchNowTVPage: View {
                     #endif
                 }
             }
-            .task(id: entries.map(\.id)) { await hero.load(entries) }
+            .task(id: showHero ? entries.map(\.id) : []) {
+                if showHero { await hero.load(entries) }
+            }
         }
         .festivalCelebration()
         .foregroundStyle(.white)
@@ -93,19 +101,7 @@ struct WatchNowTVPage: View {
         case .pinnedSources:
             let pinned = store.orderedSites(config).filter { store.pinnedSources.contains($0, origin: config.origin) }
             if !pinned.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    WatchNowTVHeading(title: L10n.text("Pinned Sources"))
-                    LazyVGrid(columns: Layout.cardColumns, spacing: Layout.cardSpacing) {
-                        ForEach(pinned) { site in
-                            RouteLink { SiteView(site: site, origin: config.origin, jarURL: config.spiderURL) } label: { SiteCard(site: site, marksPinned: false) }
-                                .tileButton().contextMenu { PinSourceButton(site: site, origin: config.origin) }
-                                .accessibilityIdentifier("home.pinned." + site.key)
-                        }
-                    }
-                    .padding(.horizontal, DiscoverLayout.gutter).padding(.vertical, 24)
-                    .focusSection()
-                }
-                .accessibilityIdentifier("home.pinnedSources")
+                PinnedSourcesCards(pinned: pinned, config: config) { WatchNowTVHeading(title: L10n.text("Pinned Sources")) }
             }
         case .recommendations: RecommendationsView(config: config, rails: true).id("recommendations")
         case .favorites:
@@ -114,6 +110,32 @@ struct WatchNowTVPage: View {
                     ForEach(Array(store.homeFavorites.prefix(20))) { WatchNowTVFavorite(item: $0) }
                 }
                 .id("favorites")
+            }
+        case .mangaFavorites:
+            let comics = MangaStore.shared.favorites
+            if !comics.isEmpty {
+                WatchNowTVRail(title: HomeSection.mangaFavorites.title, seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.height) { store.section = .manga }) {
+                    ForEach(Array(comics.prefix(20))) { favorite in
+                        RouteLink { MangaDetailView(comic: favorite.comic) } label: {
+                            WatchNowTVCover(title: favorite.comic.title, detail: favorite.comic.subtitle, poster: nil, comic: favorite.comic)
+                        }
+                        .cardButton()
+                    }
+                }
+                .id("mangaFavorites")
+            }
+        case .novelFavorites:
+            let novels = NovelLibrary.shown(NovelStore.shared.shelf)
+            if !novels.isEmpty {
+                WatchNowTVRail(title: HomeSection.novelFavorites.title, seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.height) { store.section = .novels }) {
+                    ForEach(Array(novels.prefix(20))) { entry in
+                        RouteLink { NovelDetailView(book: entry.book) } label: {
+                            WatchNowTVCover(title: entry.book.name, detail: entry.book.author, poster: nil, book: entry.book)
+                        }
+                        .cardButton()
+                    }
+                }
+                .id("novelFavorites")
             }
         case .liveTV:
             if !store.liveSources.isEmpty {
@@ -169,7 +191,7 @@ private struct WatchNowTVHero: View {
                 if let logo = details?.logo {
                     WatchNowTVLogo(url: logo).id(logo)
                 } else {
-                    Text(entry.context.videoName).font(.system(size: 64, weight: .bold)).lineLimit(2)
+                    Text(entry.context.displayVideoName).font(.system(size: 64, weight: .bold)).lineLimit(2)
                         .frame(maxWidth: 900, alignment: .leading)
                 }
             }
@@ -237,7 +259,7 @@ private struct WatchNowTVHero: View {
                 }
                 .buttonStyle(WatchNowTVDotStyle())
                 .focused($focus, equals: .page(index))
-                .accessibilityLabel(entries[index].context.videoName)
+                .accessibilityLabel(entries[index].context.displayVideoName)
                 .accessibilityAddTraits(shown ? [.isSelected] : [])
                 .accessibilityIdentifier("home.upNext.page.\(index)")
             }
@@ -399,11 +421,23 @@ struct WatchNowTVCover: View {
     var square = false
     /// Shown until the cover loads, and when there is none.
     var symbol = "film"
+    /// A comic's or a book's own cover, which its source may need asking for, in place of `poster`.
+    var comic: MangaComic?
+    var book: NovelBook?
     private var width: CGFloat { landscape ? Self.landscapeWidth : Self.width }
     private var height: CGFloat { landscape ? Self.landscapeHeight : square ? Self.width : Self.height }
+    @ViewBuilder private var picture: some View {
+        if let comic {
+            MangaCover(source: comic.sourceKey, url: comic.cover, title: comic.title, author: comic.subtitle)
+        } else if let book {
+            NovelCover(book: book)
+        } else {
+            PosterImage(url: poster, headers: headers, symbol: symbol)
+        }
+    }
     var body: some View {
         VStack(spacing: 5) {
-            PosterImage(url: poster, headers: headers, symbol: symbol).frame(width: width, height: height)
+            picture.frame(width: width, height: height)
                 .coverOverlay(alignment: .topLeading) {
                     if let badge {
                         Text(badge.text).font(.system(size: 20, weight: .bold)).foregroundStyle(.white)
@@ -566,10 +600,11 @@ struct WatchNowTVCategoryRail: View {
                 // An empty or failing category leaves no row behind.
                 Color.clear.frame(height: 0)
             } else {
-                WatchNowTVRail(title: title, seeAll: row == nil ? nil : WatchNowTVSeeAll(height: WatchNowTVCover.height, route: seeAll)) {
+                let landscape = client.site.watchNowLandscapeCovers(firstVideoID: row?.videos.first?.id)
+                WatchNowTVRail(title: title, seeAll: row == nil ? nil : WatchNowTVSeeAll(height: landscape ? WatchNowTVCover.landscapeHeight : WatchNowTVCover.height, route: seeAll)) {
                     if let row {
                         ForEach(row.videos.prefix(20)) { video in
-                            let cover = WatchNowTVCover(title: video.displayName, detail: video.displayRemarks, poster: video.poster, headers: video.posterHeaders)
+                            let cover = WatchNowTVCover(title: video.displayName, detail: video.displayRemarks, poster: video.poster, headers: video.posterHeaders, landscape: landscape)
                             if isIndex && video.namesTitle {
                                 Button { store.searchVideos(video.name) } label: { cover }.cardButton()
                             } else {

@@ -143,11 +143,46 @@ struct MusicCollectionTile: View {
     #endif
 }
 
+/// The list presentation uses the same destination and like menu as each cover tile.
+struct MusicCollectionListRow: View {
+    let collection: MusicCollection
+
+    var body: some View {
+        RouteLink { MusicCollectionView(collection: collection) } label: {
+            HStack(spacing: 12) {
+                MusicArtwork(url: collection.artwork, size: 52, symbol: collection.kind == .album ? "square.stack" : "music.note.list")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(ContentText.display(collection.title)).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
+                    Text(collection.subtitle ?? collection.platform.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .contextMenu { MusicCollectionLikeButton(collection: collection) }
+    }
+}
+
 /// The Music page with nothing searched, laid out as Discover is for video: a row of covers for each
 /// shelf (charts, playlists, new albums), scrolling sideways. On the Mac and iPhone a shelf's title
 /// opens all of it as a grid. The shelves come from `MusicBrowseModel`, whatever catalog filled them.
 struct MusicBrowseShelves: View {
     let sections: [MusicBrowseSection]
+    #if !os(tvOS)
+    /// On the Music page a shelf can be hidden from its heading's menu (#6866); a source's own page lists them all. Not on
+    /// Apple TV, which has no Edit Layout to bring one back.
+    var hides = false
+    @StoredSetting(MusicBrowse.hiddenShelvesKey) private var hiddenShelves = ""
+    @StoredSetting(MusicBrowse.shelfOrderKey) private var shelfOrder = ""
+    @StoredSetting(MusicBrowse.shelfStyleKey) private var shelfStyle = MusicBrowse.ShelfStyle.standard
+    @State private var shuffled: [String: [MusicCollection]] = [:]
+    private var shown: [MusicBrowseSection] {
+        let visible = hides ? MusicBrowse.shown(sections, hidden: hiddenShelves) : sections
+        return hides ? MusicBrowse.ordered(visible, saved: shelfOrder) : visible
+    }
+    #endif
 
     var body: some View {
         #if os(tvOS)
@@ -164,15 +199,54 @@ struct MusicBrowseShelves: View {
         .padding(.horizontal, -MusicBrowseMetrics.inset)
         #else
         VStack(alignment: .leading, spacing: MusicBrowseMetrics.sectionSpacing) {
-            ForEach(sections) { section in
+            ForEach(shown) { section in
+                let items = shuffled[section.id] ?? section.collections
                 VStack(alignment: .leading, spacing: MusicBrowseMetrics.headerSpacing) {
-                    MusicSectionLink(title: section.title) { MusicCollectionsPage(title: section.title, collections: section.collections) }
-                    ScrollStrip(overlayArrows: true, arrowCenter: MusicBrowseMetrics.cover / 2) { tiles(section.collections) }
+                    MusicSectionLink(title: section.title) { MusicCollectionsPage(title: section.title, collections: items) }
+                        .contextMenu {
+                            if hides {
+                                Button { withAnimation(ContinuousMotion.rows) { hiddenShelves = MusicBrowse.hidingShelf(section, in: hiddenShelves) } } label: {
+                                    Label(L10n.text("Hide"), menuIcon: "eye.slash")
+                                }
+                                .accessibilityIdentifier("music.shelf.hide")
+                            }
+                        }
+                        // Before the chevron, which stays in line with the other shelves' chevrons.
+                        .overlay(alignment: .trailing) {
+                            if section.id == MusicBrowse.playlists && items.count > 1 { shuffleButton(section.id, items) }
+                        }
+                    if shelfStyle == .list {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            // The heading opens the rest.
+                            ForEach(items.prefix(5)) { MusicCollectionListRow(collection: $0) }
+                        }
+                    } else {
+                        ScrollStrip(overlayArrows: true, arrowCenter: MusicBrowseMetrics.cover / 2) { tiles(items) }
+                    }
                 }
             }
         }
+        .onChange(of: sections) { shuffled.removeAll() }
         #endif
     }
+
+    #if !os(tvOS)
+    /// Puts the recommended playlists in another order (#5678).
+    private func shuffleButton(_ id: String, _ items: [MusicCollection]) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.25)) { shuffled[id] = items.shuffled() }
+        } label: {
+            Image(systemName: "shuffle").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                .frame(width: 32, height: 32).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.text("Shuffle"))
+        #if os(macOS)
+        .help(L10n.text("Shuffle"))
+        #endif
+        .padding(.trailing, 22)
+    }
+    #endif
 
     private func tiles(_ items: [MusicCollection]) -> some View {
         LazyHStack(alignment: .top, spacing: MusicBrowseMetrics.tileSpacing) {
@@ -258,6 +332,8 @@ private struct MusicSongGrid: View {
 /// A song in the grid: cover, title and artist; on the Mac its menu too, on Apple TV a long press.
 private struct MusicSongCell: View {
     @Environment(Store.self) private var store
+    @Environment(\.openRoute) private var openRoute
+    @Environment(\.musicAlbumOnScreen) private var albumOnScreen
     let track: MusicTrack
     var divider = true
     let action: () -> Void
@@ -268,7 +344,7 @@ private struct MusicSongCell: View {
         #if os(tvOS)
         Button(action: action) {
             HStack(spacing: 18) {
-                MusicArtwork(url: track.artwork, size: MusicBrowseMetrics.songArt)
+                artwork
                     .overlay { if current { MusicPlayingBadge(current: true) } }
                 labels(current: current, title: 26, artist: 21)
             }
@@ -290,8 +366,9 @@ private struct MusicSongCell: View {
         }
         #else
         HStack(spacing: 10) {
-            MusicArtwork(url: track.artwork, size: MusicBrowseMetrics.songArt)
-                .overlay { if current || hovering { MusicPlayingBadge(current: current) } }
+            // A cover that opens the album says nothing of playing on hover.
+            artwork
+                .overlay { if current || hovering && !opensAlbum { MusicPlayingBadge(current: current) } }
             labels(current: current, title: 12.5, artist: 11.5)
             MusicRowHeart(track: track, revealed: hovering)
             MusicTrackMenu(tracks: [track])
@@ -304,6 +381,34 @@ private struct MusicSongCell: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(.default, action)
+        #if os(macOS)
+        .accessibilityActions {
+            if let openRoute, MusicAlbumLookup.hasAlbumID(track),
+               albumOnScreen.map(MusicMatching.normalize) != track.album.map(MusicMatching.normalize) {
+                Button(L10n.text("Go to Album")) { openRoute(MusicAlbumMenu.route(for: track)) }
+            }
+        }
+        #endif
+        #endif
+    }
+
+    private var opensAlbum: Bool {
+        #if os(macOS)
+        openRoute != nil && MusicAlbumLookup.hasAlbumID(track) && albumOnScreen.map(MusicMatching.normalize) != track.album.map(MusicMatching.normalize)
+        #else
+        false
+        #endif
+    }
+    @ViewBuilder private var artwork: some View {
+        #if os(macOS)
+        if let openRoute, MusicAlbumLookup.hasAlbumID(track),
+           albumOnScreen.map(MusicMatching.normalize) != track.album.map(MusicMatching.normalize) {
+            MusicAlbumCoverButton(track: track, size: MusicBrowseMetrics.songArt, openRoute: openRoute)
+        } else {
+            MusicArtwork(url: track.artwork, size: MusicBrowseMetrics.songArt)
+        }
+        #else
+        MusicArtwork(url: track.artwork, size: MusicBrowseMetrics.songArt)
         #endif
     }
 
@@ -323,11 +428,14 @@ private struct MusicPlayingBadge: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 5, style: .continuous).fill(.black.opacity(0.42))
-            Image(systemName: current ? "waveform" : "play.fill")
-                .font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
-                .symbolEffect(.variableColor.iterative, isActive: current)
+            if current {
+                PlayingWaveform(size: 13, weight: .bold, color: .white).fixedSize()
+            } else {
+                Image(systemName: "play.fill").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+            }
         }
         .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 }
 
@@ -400,6 +508,8 @@ struct MusicSongTable: View {
 
 private struct MusicSongTableRow: View {
     @Environment(Store.self) private var store
+    @Environment(\.openRoute) private var openRoute
+    @Environment(\.musicAlbumOnScreen) private var albumOnScreen
     let index: Int
     let track: MusicTrack
     let numbered: Bool
@@ -424,8 +534,19 @@ private struct MusicSongTableRow: View {
                 .font(.system(size: 12)).foregroundStyle(.secondary)
                 .frame(width: 24, alignment: .trailing)
             } else {
-                MusicArtwork(url: track.artwork, size: 36)
-                    .overlay { if current || hovering { MusicPlayingBadge(current: current) } }
+                Group {
+                    #if os(macOS)
+                    if !picking, let openRoute, MusicAlbumLookup.hasAlbumID(track),
+                       albumOnScreen.map(MusicMatching.normalize) != track.album.map(MusicMatching.normalize) {
+                        MusicAlbumCoverButton(track: track, size: 36, openRoute: openRoute)
+                    } else {
+                        MusicArtwork(url: track.artwork, size: 36)
+                    }
+                    #else
+                    MusicArtwork(url: track.artwork, size: 36)
+                    #endif
+                }
+                .overlay { if current || hovering && !(opensAlbum && !picking) { MusicPlayingBadge(current: current) } }
             }
             HStack(spacing: 6) {
                 Text(track.displayTitle).lineLimit(1)
@@ -460,6 +581,22 @@ private struct MusicSongTableRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(current || picked ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default) { tap(picking) }
+        #if os(macOS)
+        .accessibilityActions {
+            if !picking, let openRoute, MusicAlbumLookup.hasAlbumID(track),
+               albumOnScreen.map(MusicMatching.normalize) != track.album.map(MusicMatching.normalize) {
+                Button(L10n.text("Go to Album")) { openRoute(MusicAlbumMenu.route(for: track)) }
+            }
+        }
+        #endif
+    }
+
+    private var opensAlbum: Bool {
+        #if os(macOS)
+        openRoute != nil && MusicAlbumLookup.hasAlbumID(track) && albumOnScreen.map(MusicMatching.normalize) != track.album.map(MusicMatching.normalize)
+        #else
+        false
+        #endif
     }
 
     private func tap(_ picking: Bool) {
@@ -510,6 +647,7 @@ struct MusicCollectionHeader: View {
         HStack(alignment: .bottom, spacing: 28) {
             MusicLargeArtwork(url: collection.artwork, lookup: .album(apple), size: 236,
                               symbol: collection.kind == .album ? "square.stack" : "music.note.list")
+                .coverLanding(cornerRadius: 236 * 0.12)
                 .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
             VStack(alignment: .leading, spacing: 4) {
                 Text(ContentText.display(collection.title)).font(.system(size: 26, weight: .bold)).lineLimit(2)

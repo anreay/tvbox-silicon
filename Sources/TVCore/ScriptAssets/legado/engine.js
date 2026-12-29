@@ -454,11 +454,13 @@ class JsoupResponse extends StrResponse {
 let requestCount = 0, deadline = Infinity;
 const tracing = (() => { try { return host('novel.flag', 'trace') === '1'; } catch { return false; } })();
 const hasHeader = (headers, name) => Object.keys(headers).some(k => k.toLowerCase() === name.toLowerCase());
-function sendHTTP({ url, method = 'GET', headers = {}, body = null, timeout = 15000 }) {
+function sendHTTP({ url, method = 'GET', headers = {}, body = null, timeout = 15000, passesChecks = false }) {
     if (++requestCount > 400) fail('This source made too many requests.');
     const left = deadline - Date.now();
     if (left < 500) fail('The book source took too long to answer.');
-    const request = { url, method, headers: { ...headers }, timeout: Math.min(timeout, left), jar: String(S?.bookSourceUrl ?? '') };
+    const request = { url, method, headers: { ...headers }, timeout: Math.min(timeout, left), jar: String(S?.bookSourceUrl ?? ''),
+        // `fetchResponse` passes a bot check in the web view itself; for the others the app does, within what is left.
+        passesChecks, left: Math.min(left, 60000) };
     if (!hasHeader(request.headers, 'User-Agent')) request.headers['User-Agent'] = UA;
     if (!hasHeader(request.headers, 'Cookie')) { const manual = cookie.manual(url); if (manual) request.headers.Cookie = manual; }
     if (body != null && method !== 'GET' && method !== 'HEAD') request.body = body;
@@ -589,7 +591,7 @@ function fetchResponse(request) {
                 const text = m ? (m[2] ? decodeBase64(m[3], request.charset) : decodeURIComponent(m[3])) : '';
                 return new StrResponse(url, text, 200, {});
             }
-            const answer = sendHTTP({ url, method: request.method, headers, body });
+            const answer = sendHTTP({ url, method: request.method, headers, body, passesChecks: true });
             const text = request.type ? hexFromBytes(bytesFromBase64(answer.base64 ?? '')) : decodeAnswer(answer, request.charset);
             // A bot check a browser passes by itself (Cloudflare, a probe.js page): pass it in the web view, whose
             // cookies then go with the source's next requests.
@@ -598,7 +600,7 @@ function fetchResponse(request) {
                 // The check passed on the site's front page, then the form again with its cookies.
                 try {
                     webView({ url: url.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1/'), headers, challenge: true });
-                    const again = sendHTTP({ url, method: request.method, headers, body });
+                    const again = sendHTTP({ url, method: request.method, headers, body, passesChecks: true });
                     const retried = decodeAnswer(again, request.charset);
                     if (!isBotCheck(again.code, retried)) return new StrResponse(again.url || url, retried, again.code ?? 0, again.headers ?? {});
                 }
@@ -609,7 +611,7 @@ function fetchResponse(request) {
                     const page = webView({ url, headers, challenge: true });
                     // The request again, now with the check's cookies: the page as the source's rules expect it
                     // (a browser may land elsewhere, such as a site's mobile pages).
-                    const again = sendHTTP({ url, method: 'GET', headers });
+                    const again = sendHTTP({ url, method: 'GET', headers, passesChecks: true });
                     const retried = decodeAnswer(again, request.charset);
                     if (!isBotCheck(again.code, retried)) return new StrResponse(again.url || url, retried, again.code ?? 0, again.headers ?? {});
                     if (!isBotCheck(200, page.content)) return new StrResponse(page.url || url, page.content, 200, {});
@@ -1506,7 +1508,26 @@ Object.assign(Analyzer.prototype, {
     startBrowser(url) { openBrowser(this, url, false); },
     startBrowserAwait(url) { return openBrowser(this, url, true); },
     showBrowser() { fail('This source needs a browser, which Yingxia does not offer.'); }, openUrl() { }, openVideoPlayer() { },
-    getVerificationCode() { fail('This source needs a verification code, which Yingxia cannot show.'); },
+    // Legado's captcha dialog (#5384): during sign-in the script stops here, the app shows the
+    // picture and asks, and the script runs again with the typed code from the journal. The
+    // picture is fetched through the source's own requests, so its cookies are the ones the
+    // sign-in then sends. Outside sign-in there is nobody to ask.
+    getVerificationCode(imageUrl) {
+        const run = signInNow;
+        if (!run) fail('This source needs a verification code, which Yingxia cannot show.');
+        if (run.page || run.captcha) throw new SignInStop();
+        const address = absoluteURL(this.baseUrl ?? S.bookSourceUrl, String(imageUrl ?? ''));
+        const [page] = splitOptions(address);
+        if (!isWebAddress(page)) fail('This source has no valid verification-code picture.');
+        const answer = sendHTTP({ url: page, headers: { Referer: String(S.bookSourceUrl ?? '') } });
+        const kept = run.journal[run.at];
+        if (kept && kept.kind === 'captcha') { run.at++; return kept.answer; }
+        if (kept) run.journal.length = run.at;
+        run.captchaAt = run.at;
+        const type = String(answer.headers?.['content-type'] ?? 'image/png').split(';')[0].trim() || 'image/png';
+        run.captcha = 'data:' + type + ';base64,' + (answer.base64 ?? '');
+        throw new SignInStop();
+    },
     queryTTF() { return null; }, queryBase64TTF() { return null; }, replaceFont(text) { return text; },
     getReadBookConfig() { return '{}'; }, getReadBookConfigMap() { return {}; }, getThemeMode() { return 'day'; }, getThemeConfig() { return '{}'; }, getThemeConfigMap() { return {}; },
     refreshBookInfo() { }, refreshBookToc() { }, refreshContent() { }, cacheContent() { }, tick() { }, reGetBook() { }, refreshTocUrl() { },
@@ -1944,6 +1965,8 @@ function exploreKinds() {
             if (typeof style === 'string') { try { style = JSON.parse(style); } catch { style = null; } }
             const kind = { title: String(k.title), url: k.url == null ? '' : String(k.url) };
             if (style && typeof style === 'object' && style.layout_wrapBefore) kind.wrap = true;
+            // One as wide as the page (a genre) heads the lists after it.
+            if (style && typeof style === 'object' && Number(style.layout_flexBasisPercent) === 1) kind.full = true;
             kinds.push(kind);
         }
     } else {
@@ -2176,20 +2199,22 @@ class SignInRun {
     constructor(code, values, earlier = null) {
         this.code = code; this.given = values; this.values = { ...values }; this.said = [];
         this.journal = earlier?.journal ?? []; this.at = 0;
-        this.visited = earlier ? earlier.visited + 1 : 0; // pages the viewer has been to and come back from
+        this.visited = earlier ? earlier.visited + (earlier.page ? 1 : 0) : 0; // pages the viewer has been to and come back from
         this.shown = earlier ? earlier.shown + earlier.said.length : 0; // messages the viewer has seen
         this.opened = this.spoken = 0; // how many of each this run has come to
         this.page = null; // the page the script waits for
         this.later = null; // a page it opened without waiting
+        this.captcha = null; // the verification-code picture the script waits for (#5384)
+        this.captchaAt = -1; // where its answer goes in the journal
     }
-    say(message) { if (!this.page && ++this.spoken > this.shown) this.said.push(message); }
+    say(message) { if (!this.page && !this.captcha && ++this.spoken > this.shown) this.said.push(message); }
 }
 let signInNow = null, signInWaiting = null;
 function journalled(kind, call) {
     const run = signInNow;
     if (!run) return call();
     // A script's own `catch` around the browser call runs on: it is to change nothing.
-    if (run.page) { if (kind === 'store') return ''; throw new SignInStop(); }
+    if (run.page || run.captcha) { if (kind === 'store') return ''; throw new SignInStop(); }
     const kept = run.journal[run.at];
     if (kept && kept.kind !== kind) run.journal.length = run.at; // it took another way this time
     if (run.at === run.journal.length) run.journal.push({ kind, answer: call() });
@@ -2230,12 +2255,13 @@ function signInRun(code, values, earlier = null) {
     const run = signInNow = new SignInRun(code, values, earlier);
     signInWaiting = null;
     const outcome = value => {
-        if (run.page) signInWaiting = run;
-        return { value, said: run.said, values: run.values, browser: run.page ?? run.later ?? undefined };
+        if (run.page || run.captcha) signInWaiting = run;
+        return { value, said: run.said, values: run.values, browser: run.page ?? run.later ?? undefined,
+                 captcha: run.captcha ?? undefined };
     };
     try { return outcome(signInEval(code, values)); }
     catch (error) {
-        if (run.page) return outcome(true);
+        if (run.page || run.captcha) return outcome(true);
         // The page it opened without waiting is shown all the same, with the script's message.
         if (run.later) { run.said.push(error.message); return outcome(true); }
         throw error;
@@ -2247,8 +2273,18 @@ function signInResumed(page) {
     const run = signInWaiting;
     signInWaiting = null;
     if (!run || hostOf(run.page) !== hostOf(page)) return { said: [], values: null };
-    const { said, values, browser } = signInRun(run.code, run.given, run);
-    return { said, values, browser };
+    const { said, values, browser, captcha } = signInRun(run.code, run.given, run);
+    return { said, values, browser, captcha };
+}
+/// The viewer typed the verification code (#5384): the rest of that script, with the code journalled.
+function signInCaptcha(code) {
+    const run = signInWaiting;
+    signInWaiting = null;
+    if (!run || run.captchaAt < 0) return { said: [], values: null };
+    run.journal[run.captchaAt] = { kind: 'captcha', answer: String(code ?? '') };
+    run.journal.length = run.captchaAt + 1;
+    const { said, values, browser, captcha } = signInRun(run.code, run.given, run);
+    return { said, values, browser, captcha };
 }
 function signInRows(stored) {
     const rule = String(S.loginUi ?? '').trim();
@@ -2293,16 +2329,16 @@ function signIn(values) {
     if (!Object.keys(map).length) { store.remove('login', 'info'); return { said: [], values: null }; }
     store.set('login', 'info', JSON.stringify(map));
     if (!loginScript()) return { said: [], values: null };
-    const { value, said, values: changed, browser } = signInRun("typeof login == 'function' ? (login.apply(this), true) : false", map);
+    const { value, said, values: changed, browser, captcha } = signInRun("typeof login == 'function' ? (login.apply(this), true) : false", map);
     if (value === false) fail('This source has no login function.');
-    return { said, values: changed, browser };
+    return { said, values: changed, browser, captcha };
 }
 /// A form button: a web page to open, or a script run with the form's values.
 function signInAction(values, action) {
     const text = String(action ?? '').trim();
     if (isWebAddress(text)) return { said: [], values: null, open: text };
-    const { said, values: changed, browser } = signInRun(text, stringMap(values));
-    return { said, values: changed, browser };
+    const { said, values: changed, browser, captcha } = signInRun(text, stringMap(values));
+    return { said, values: changed, browser, captcha };
 }
 
 // --- Entry points (NovelRuntime.swift) --------------------------------------------------------
@@ -2427,6 +2463,7 @@ globalThis.__legado = {
     logout: budget => run(() => signOut(), budget),
     // The cookies of a sign-in on the website, for the source's requests (Legado's WebViewLoginFragment).
     keepCookies: (url, text, budget) => run(() => { cookie.replaceCookie(String(url), String(text)); store.set('login', 'web', url); return signInResumed(String(url)); }, budget),
+    verificationCode: (code, budget) => run(() => signInCaptcha(String(code)), budget),
     // Debugging: a rule run on a text.
     rule: (rule, content, base) => run(() => new Analyzer({}).setContent(String(content), base).getStringList(String(rule))),
 };

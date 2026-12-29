@@ -15,6 +15,12 @@ extension Store {
         withAnimation(.smooth) { sourceFolders.move(site, origin: config.origin, to: id) }
     }
 
+    /// Moves several sources into the group `id`, or back to their subscriptions for nil (#9248).
+    func moveSources(_ sites: [Site], toFolder id: String?) {
+        guard let config = subscription, !sites.isEmpty else { return }
+        withAnimation(.smooth) { sourceFolders.move(sites, origin: config.origin, to: id) }
+    }
+
     /// A new group, with `site` in it, or empty for nil (made by name, to choose when adding a source). An empty one
     /// needs no subscription yet: it has no source keys for an origin to qualify.
     @discardableResult
@@ -23,8 +29,8 @@ extension Store {
         return withAnimation(.smooth) { sourceFolders.create(named: name, with: site.map { [$0] } ?? [], origin: origin) }
     }
 
-    /// A subscription whose every source the viewer moved into their own groups: its card gives way to theirs, which
-    /// is the point of the groups. Its sources' menus still open it.
+    /// A subscription whose every source the viewer filed into their own groups: its card gives way to theirs while Hide
+    /// Grouped Subscriptions is on (#9935). Its sources' menus still open it.
     func isFiledAway(_ entry: SubscriptionEntry, groups: [SourceGroup]) -> Bool {
         guard let config = subscription else { return false }
         return SubscriptionFiling.away(entry: entry, groups: groups, document: documents[entry.address],
@@ -98,6 +104,20 @@ struct SourceFolderActions: View {
                 .accessibilityIdentifier("sources.group.add")
         }
         #endif
+        // The whole group on or off at once (#7627): partly hidden counts as shown, so the tap
+        // hides the rest; all hidden, it shows them all again. "Everywhere": a source in a group is the same one its
+        // subscription lists, so it leaves search and Watch Now too.
+        let groupSites = store.sourceGroups(includeHidden: true).first { $0.folderID == folder.id }?.sites ?? []
+        if !groupSites.isEmpty, let origin = store.subscription?.origin {
+            let allHidden = groupSites.allSatisfy { store.hiddenSources.contains($0, origin: origin) }
+            Button {
+                withAnimation(.smooth) { store.hiddenSources.setHidden(groupSites, origin: origin, hidden: !allHidden) }
+            } label: {
+                Label(L10n.text(allHidden ? "Show These Sources Everywhere" : "Hide These Sources Everywhere"),
+                      menuIcon: allHidden ? "eye" : "eye.slash")
+            }
+            .accessibilityIdentifier("sources.group.hideAll")
+        }
         Button { rename(folder) } label: { Label(L10n.text("Rename Group…"), menuIcon: "pencil") }
         // Groups line up as the viewer puts them (#7545), as subscriptions do from their cards' menus; Apple TV
         // included, as these are plain buttons.

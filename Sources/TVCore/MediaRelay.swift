@@ -49,7 +49,13 @@ actor MediaRelay {
     private nonisolated func base(of url: URL) -> URL? { URL(string: "http://127.0.0.1:\(url.port ?? 0)/\(token)/") }
 
     private func base(port: Int? = nil) async throws -> URL {
-        if let address, listener?.state == .ready { return address }
+        // iOS takes back a suspended app's listening sockets, and the listener may still say it is ready while its port
+        // refuses: a stream opened after a pause in the background got the dead address (#9470).
+        if let address, let current = listener, current.state == .ready {
+            guard await PlaybackFailure.loopbackPortRefuses(address) else { return address }
+            // Another caller may have replaced it meanwhile.
+            guard listener === current else { return try await base(port: port) }
+        }
         if let starting { return try await starting.value }
         listener?.cancel(); listener = nil; address = nil
         let task = Task { try await self.listen(port: port) }
@@ -143,6 +149,8 @@ final class RelaySession: @unchecked Sendable {
     /// The registered addresses in order, for picking a playlist's first segments (`StreamPrecache`).
     private var ordered: [URL] = []
     private var closed = false
+    /// What each live playlist listed last, by its address.
+    private var windows: [URL: LiveHLSRenewal.Window] = [:]
 
     init(origin: URL, headers: [String: String], trusting: Bool) {
         self.headers = headers; self.trusting = trusting; host = origin.host()?.lowercased()
@@ -173,6 +181,22 @@ final class RelaySession: @unchecked Sendable {
             keys[url] = key
             ordered.append(url)
             return key
+        }
+    }
+
+    /// A link that signs its segments afresh on each reload (a script that redirects to a newly signed playlist): each
+    /// segment keeps the name and address AVPlayer first saw, good for longer than a live window. AVPlayer fails a live
+    /// stream whose segment changes its name (-12312, #9069).
+    func keepNames(_ text: String, origin: URL, of playlist: URL) {
+        guard let window = LiveHLSRenewal.Window(text, origin: origin) else { return }
+        lock.withLock {
+            defer { windows[playlist] = window }
+            guard let previous = windows[playlist] else { return }
+            for (number, segment) in window.segments where keys[segment.url] == nil {
+                guard let old = window.signedAgain(number, since: previous), let key = keys[old], let route = routes[key] else { continue }
+                keys[segment.url] = key
+                if route.url != old { keys[old] = nil }
+            }
         }
     }
 
@@ -268,6 +292,17 @@ final class RelaySession: @unchecked Sendable {
         }
     }
 
+    /// A read-only snapshot of bytes copied for exactly these registered media routes.
+    /// A missing or unsuccessful spool has no known total; do not report a made-up percentage.
+    func precacheProgress(for urls: [URL]) -> StreamPrecache.Progress? {
+        let spools: [RelaySpool] = lock.withLock {
+            guard !closed else { return [] }
+            return urls.compactMap { keys[$0].flatMap { routes[$0] }?.spool }
+        }
+        guard !urls.isEmpty, spools.count == urls.count else { return nil }
+        return StreamPrecache.Progress.combining(spools.map { $0.copyProgress })
+    }
+
     // MARK: Serving
 
     func serve(key: String, range: String?, head: Bool, to connection: NWConnection) async {
@@ -305,6 +340,7 @@ final class RelaySession: @unchecked Sendable {
         if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else { throw TVError.unsupported("not a playlist") }
         let origin = upstream.response?.url ?? route.url
+        keepNames(text, origin: origin, of: route.url)
         return Data(Self.rewrite(text, origin: origin) { url, kind, fileExtension in self.register(url, kind: kind, fileExtension: fileExtension) }.utf8)
     }
 
@@ -412,13 +448,27 @@ final class RelaySession: @unchecked Sendable {
             return RelayHTTP.send(connection, status: (400..<600).contains(status) ? status : 502)
         }
         var fields = [("Content-Type", Self.type(upstream.response?.mimeType, route: route)), ("Accept-Ranges", "bytes")]
-        if upstream.length >= 0 { fields.append(("Content-Length", "\(upstream.length)")) }
-        if status == 206, let span = upstream.header("Content-Range") { fields.append(("Content-Range", span)) }
+        // A server that caps each range (a plugin's own proxy sent 1 MB whatever was asked): AVPlayer refuses a shorter
+        // range than it asked for (-12939), the very failure that brought the file here. It is promised all it asked
+        // for, and what follows the capped piece is asked for as it goes.
+        var rest: ClosedRange<Int64>?
+        if status == 206, range != nil, let sent = Self.contentRange(upstream.header("Content-Range")), let total = sent.total,
+           let asked = Self.span(range, length: total), asked.lowerBound == sent.span.lowerBound, asked.upperBound > sent.span.upperBound,
+           upstream.length == Int64(sent.span.count) {
+            rest = sent.span.upperBound + 1...asked.upperBound
+            fields += [("Content-Length", "\(asked.count)"), ("Content-Range", "bytes \(asked.lowerBound)-\(asked.upperBound)/\(total)")]
+        } else {
+            if upstream.length >= 0 { fields.append(("Content-Length", "\(upstream.length)")) }
+            if status == 206, let span = upstream.header("Content-Range") { fields.append(("Content-Range", span)) }
+        }
         defer { upstream.close(); connection.cancel() }
         do {
             try await RelayHTTP.write(RelayHTTP.header(status: status, fields: fields), to: connection)
             guard !head else { return }
-            while let data = try await upstream.next() { try await RelayHTTP.write(data, to: connection) }
+            var wrote: Int64 = 0
+            while let data = try await upstream.next() { try await RelayHTTP.write(data, to: connection); wrote += Int64(data.count) }
+            // A piece that broke off early would put the rest at the wrong place.
+            if let rest, wrote == upstream.length { try await passthrough(route, from: rest.lowerBound, through: rest.upperBound, to: connection) }
         } catch {}
     }
 
@@ -736,6 +786,7 @@ final class RelaySpool: @unchecked Sendable {
     private let lock = NSLock()
     private let upstream: RelayUpstream
     private let declared: Int64?
+    private let plannedCopyLength: Int64
     private var written: Int64 = 0
     private var finished = false
     private var failure: Error?
@@ -758,6 +809,7 @@ final class RelaySpool: @unchecked Sendable {
         if let room = Self.room(), max(planned, Self.unknownLimit) + Self.margin > room { throw TVError.unsupported("no room for a copy") }
         self.upstream = upstream
         declared = upstream.length > 0 ? upstream.length : nil
+        plannedCopyLength = planned
         let cap = declared == nil ? Self.unknownLimit : Self.limit
         let deadline: ContinuousClock.Instant? = declared == nil ? .now + Self.unknownTime : nil
         file = FileManager.default.temporaryDirectory.appending(path: "\(Self.prefix)\(getpid())-\(UUID().uuidString).bin")
@@ -876,6 +928,14 @@ final class RelaySpool: @unchecked Sendable {
 
     /// How many bytes are on disk now, without waiting.
     var writtenNow: Int64 { lock.withLock { written } }
+
+    /// Prefix length rather than the original file length; a final chunk can overshoot the requested prefix.
+    var copyProgress: StreamPrecache.Progress? {
+        lock.withLock {
+            StreamPrecache.Progress.snapshot(written: written, planned: plannedCopyLength,
+                                             finished: finished, failed: failure != nil)
+        }
+    }
 
     /// The file's length: its server's Content-Length, or once it all arrived.
     func totalLength() async throws -> Int64 {

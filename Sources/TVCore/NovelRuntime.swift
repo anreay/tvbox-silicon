@@ -4,6 +4,32 @@ import CryptoKit
 import WebKit
 #endif
 
+/// Which of a sign-in page's cookies belong to the source (#7503). The page is often on
+/// `www.` while the account API the source calls lives on `api.` of the same site, and the
+/// session cookie is set for that host: keeping only cookies for the page's own host dropped
+/// it, so the source's requests went out as a guest and the API answered 401. Cookies are
+/// kept for the page's registrable domain, the same grouping the engine's cookie store uses.
+public enum NovelSignInCookies {
+    public static func applies(cookieDomain: String, pageHost: String) -> Bool {
+        let domain = cookieDomain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let host = pageHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !domain.isEmpty, !host.isEmpty else { return false }
+        if host == domain || host.hasSuffix("." + domain) { return true }
+        return registrable(domain) == registrable(host)
+    }
+
+    /// The last two labels, or three under a second-level suffix like `com.cn` — mirroring the
+    /// engine's `subDomain`, so a cookie kept here is found where the engine looks for it. An
+    /// address or a single label is its own domain.
+    static func registrable(_ host: String) -> String {
+        let labels = host.split(separator: ".").map(String.init)
+        guard labels.count > 2, labels.contains(where: { Int($0) == nil }) else { return host }
+        let secondLevel: Set<String> = ["com", "net", "org", "gov", "edu", "ac", "co"]
+        let count = secondLevel.contains(labels[labels.count - 2]) && labels[labels.count - 1].count == 2 ? 3 : 2
+        return labels.suffix(count).joined(separator: ".")
+    }
+}
+
 /// Runs Legado book sources (github.com/LegadoTeam/legado) in-process on QuickJS, with Legado's rule engine
 /// ported to ScriptAssets/legado/engine.js. Requests are synchronous inside a runtime, as in Legado's Rhino
 /// scripts, so a runtime answers one call at a time.
@@ -73,7 +99,23 @@ public actor NovelRuntime {
     /// A chapter's text. `next` is the following chapter (not a volume heading), which tells a source whose
     /// chapters run over several pages where this one ends.
     public func content(_ source: NovelSource, book: NovelBook, chapter: NovelChapter, next: NovelChapter?) async throws -> NovelContent {
-        let value = try await readingCall(source, "content", [Self.object(book), Self.object(chapter), next.map(Self.object) ?? NSNull()], budget: 45) as? [String: Any]
+        try await content(source, book: book, chapter: chapter, next: next, pooled: false)
+    }
+
+    /// A chapter's text for a whole-book download, run in a pooled runtime instead of the source's one
+    /// reading runtime: that one answers a single call at a time, so chapters fetched through it queue
+    /// however many the download asks for at once. The pooled runtimes are the search lanes; a source's
+    /// variables and cookies live in NovelStore and NovelHTTP, not in a runtime, so the same source
+    /// loaded into a lane reads the same chapter. Reading itself stays on the reading runtime, which
+    /// keeps whatever state a sign-in left there.
+    public func downloadContent(_ source: NovelSource, book: NovelBook, chapter: NovelChapter, next: NovelChapter?) async throws -> NovelContent {
+        try await content(source, book: book, chapter: chapter, next: next, pooled: true)
+    }
+
+    private func content(_ source: NovelSource, book: NovelBook, chapter: NovelChapter, next: NovelChapter?, pooled: Bool) async throws -> NovelContent {
+        let arguments: [Any] = [Self.object(book), Self.object(chapter), next.map(Self.object) ?? NSNull()]
+        let value = try await (pooled ? pooledCall(source, "content", arguments, budget: 45)
+                                      : readingCall(source, "content", arguments, budget: 45)) as? [String: Any]
         let content = try decode(NovelContent.self, value)
         // Illustrations (#3584): only web addresses are fetched, and a marker without its picture is dropped
         // rather than shown as a stray private-use character.
@@ -121,10 +163,16 @@ public actor NovelRuntime {
         try await signInStep(source, "keepCookies", [page, cookies])
     }
 
+    /// The verification code the viewer typed for a script waiting in `java.getVerificationCode` (#5384):
+    /// the rest of that script.
+    public func verificationCode(_ source: NovelSource, code: String) async throws -> NovelSignInOutcome {
+        try await signInStep(source, "verificationCode", [code])
+    }
+
     /// A script that opened a page waits for it in its runtime: that one stays while the viewer signs in there.
     private func signInStep(_ source: NovelSource, _ function: String, _ arguments: [Any]) async throws -> NovelSignInOutcome {
         let outcome = try decode(NovelSignInOutcome.self, try await readingCall(source, function, arguments, budget: 60))
-        if outcome.browser != nil { signingIn = source.key } else if signingIn == source.key { signingIn = nil }
+        if outcome.browser != nil || outcome.captcha != nil { signingIn = source.key } else if signingIn == source.key { signingIn = nil }
         return outcome
     }
 
@@ -465,6 +513,14 @@ final class NovelHost: ScriptHostExtension, @unchecked Sendable {
     }
 }
 
+/// What the relay answered, handed to the script thread; it may come after that thread stopped waiting.
+private final class RelayAnswer<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T?
+    var value: T? { lock.withLock { stored } }
+    func set(_ value: T?) { lock.withLock { stored = value } }
+}
+
 /// Book sources' requests: one URLSession per source with its own cookies (in memory, as Legado's OkHttp
 /// cookie jar), trusting servers' certificates as Legado does (many novel sites have broken TLS setups).
 final class NovelHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -532,26 +588,142 @@ final class NovelHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if method != "GET", method != "HEAD" {
             if let encoded = options["bodyBase64"] as? String { request.httpBody = Data(base64Encoded: encoded) } else if let body = options["body"] as? String { request.httpBody = Data(body.utf8) }
         }
-        let session = session(options["jar"] as? String ?? "")
-        let semaphore = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) var result: (Data?, URLResponse?, Error?) = (nil, nil, nil)
-        let task = session.dataTask(with: request) { data, response, error in result = (data, response, error); semaphore.signal() }
-        if options["redirect"] as? Bool == false { task.delegate = Stop() }
-        task.resume()
-        if semaphore.wait(timeout: .now() + timeout + 5) == .timedOut { task.cancel(); return Self.reply(["code": 0, "failed": "The site did not answer in time."]) }
-        if let error = result.2 {
-            return Self.reply(["code": 0, "failed": "Network request to \(url.host ?? "") failed: \(error.localizedDescription)"])
+        let jar = options["jar"] as? String ?? ""
+        let session = session(jar)
+        // engine.js's own requests pass a check in the source's web view (`fetchResponse`): their cookies and
+        // User-Agent are that page's, which a clearance from here would only undo.
+        let host = options["passesChecks"] as? Bool == true ? "" : target.host?.lowercased() ?? ""
+        // The script's own time left: a search's lane must not sit out a check for a minute.
+        let began = Date(), left = (options["left"] as? Double ?? 60000) / 1000
+        // A clearance earned earlier (for a Python or comic source, or a book source before) only works
+        // with its own User-Agent, so a request to that site carries both from the start, as comic
+        // requests do (#7926). Book sources with their own request layer never reach engine.js's bot
+        // check handling, so the check is answered here instead.
+        if !host.isEmpty, let clearance = Self.storedClearance(host: host) {
+            Self.applyClearance(clearance, to: &request, session: session)
         }
-        guard let response = result.1 as? HTTPURLResponse else { return Self.reply(["code": 0, "failed": "Network request to \(url.host ?? "") failed"]) }
+        var (bodyData, httpResponse, failure) = send(request, session: session, timeout: timeout,
+                                                     redirect: options["redirect"] as? Bool != false)
+        if failure == nil, let challenged = httpResponse, Self.isChallenge(challenged, bodyData ?? Data()), !host.isEmpty,
+           let clearance = Self.solveClearance(host: host, page: method == "GET" ? target
+                                                : URL(string: scheme + "://" + host + "/") ?? target,
+                                                within: left - Date().timeIntervalSince(began) - 3) {
+            // Still the check: earn a clearance the way Python and comic sources do — out of sight first,
+            // brought forward when the viewer must tap, never during a global search (#8126, see
+            // CloudflareRelay.searchBegan) — and ask once more with it. No solver (Apple TV) or a
+            // refused check keeps the answer as it was; the relay itself holds off re-asking a site
+            // that refused. A second check page is returned as-is: one retry, no loop.
+            Self.applyClearance(clearance, to: &request, session: session)
+            (bodyData, httpResponse, failure) = send(request, session: session, timeout: timeout,
+                                                    redirect: options["redirect"] as? Bool != false)
+        }
+        if let failure {
+            return Self.reply(["code": 0, "failed": failure == .timedOut ? "The site did not answer in time."
+                               : "Network request to \(url.host ?? "") failed: \(failure.message)"])
+        }
+        guard let response = httpResponse else { return Self.reply(["code": 0, "failed": "Network request to \(url.host ?? "") failed"]) }
         var headers: [String: String] = [:]
         for (name, value) in response.allHeaderFields { headers["\(name)".lowercased()] = "\(value)" }
         // A rewritten request answers as the address the source asked for, which its rules may read (`baseUrl`).
         let final = target == url ? response.url ?? url : url
         var cookies: [String: String] = [:]
         for cookie in session.configuration.httpCookieStorage?.cookies(for: final) ?? [] { cookies[cookie.name] = cookie.value }
-        var body = result.0 ?? Data()
+        var body = bodyData ?? Data()
         if response.statusCode == 200, let adapted = XimalayaAudio.adapt(body, requested: url) { body = adapted }
         return Self.reply(["url": final.absoluteString, "code": response.statusCode, "headers": headers, "base64": body.base64EncodedString(), "cookies": cookies])
+    }
+
+    private enum SendFailure: Equatable {
+        case timedOut
+        case network(String)
+        var message: String { if case .network(let text) = self { return text }; return "" }
+    }
+
+    /// One request, waited on as `perform` always has: the script thread waits, URLSession answers.
+    private func send(_ request: URLRequest, session: URLSession, timeout: TimeInterval, redirect: Bool)
+        -> (Data?, HTTPURLResponse?, SendFailure?) {
+        let semaphore = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var result: (Data?, URLResponse?, Error?) = (nil, nil, nil)
+        let task = session.dataTask(with: request) { data, response, error in result = (data, response, error); semaphore.signal() }
+        if !redirect { task.delegate = Stop() }
+        task.resume()
+        if semaphore.wait(timeout: .now() + timeout + 5) == .timedOut { task.cancel(); return (nil, nil, .timedOut) }
+        if let error = result.2 { return (nil, nil, .network(error.localizedDescription)) }
+        return (result.0, result.1 as? HTTPURLResponse, nil)
+    }
+
+    /// A Cloudflare check page, as the relay recognises it for Python sources, or a redirect onto one.
+    /// engine.js's bot check also counts 202, which Cloudflare answers while the check runs; the same
+    /// body signs gate it here, so a page that merely mentions a challenge is not one — solving would
+    /// forget the clearance already earned for the site first.
+    static func isChallenge(_ http: HTTPURLResponse, _ data: Data) -> Bool {
+        if http.url?.path.contains("/cdn-cgi/challenge") == true { return true }
+        guard [202, 403, 429, 503].contains(http.statusCode) else { return false }
+        if http.value(forHTTPHeaderField: "cf-mitigated") == "challenge" { return true }
+        guard http.value(forHTTPHeaderField: "server")?.lowercased().contains("cloudflare") == true else { return false }
+        let head = data.prefix(64 << 10)
+        return head.range(of: Data("challenge-platform".utf8)) != nil || head.range(of: Data("_cf_chl_opt".utf8)) != nil
+            || head.range(of: Data("Just a moment...".utf8)) != nil
+    }
+
+    /// Puts a clearance on a request: its cookies go in the source's jar (so `java.getCookie` and later
+    /// requests find them), and the request names the User-Agent they were issued to, since Cloudflare
+    /// honours `cf_clearance` only with that agent. A ticket the source named itself in its Cookie
+    /// header gives way to the earned one; its other cookies stay.
+    static func applyClearance(_ clearance: CloudflareClearance, to request: inout URLRequest, session: URLSession) {
+        request.setValue(clearance.userAgent, forHTTPHeaderField: "User-Agent")
+        if let header = request.value(forHTTPHeaderField: "Cookie") {
+            let kept = header.split(separator: ";")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { part in
+                    guard let name = part.split(separator: "=", maxSplits: 1).first else { return false }
+                    return clearance.cookies[String(name)] == nil
+                }
+            request.setValue(kept.isEmpty ? nil : kept.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        }
+        // The leading dot is what lets URLSession send it to `www.` and the other hosts under the site too.
+        let site = clearance.domain, domain = site.hasPrefix(".") || !site.contains(".") || Int(site.split(separator: ".").last ?? "") != nil ? site : "." + site
+        for (name, value) in clearance.cookies {
+            var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain,
+                                                            .path: "/", .expires: clearance.expires]
+            if request.url?.scheme == "https" { properties[.secure] = "TRUE" }
+            if let cookie = HTTPCookie(properties: properties) {
+                session.configuration.httpCookieStorage?.setCookie(cookie)
+            }
+        }
+    }
+
+    /// The relay's stored clearance for `host`, waited on from the script thread. The relay is an
+    /// actor; this only reads its cache, so the wait is short.
+    private static func storedClearance(host: String) -> CloudflareClearance? {
+        awaitRelay { await CloudflareRelay.shared.clearance(for: host) }
+    }
+
+    /// Earns a clearance through the relay, waited on from the script thread while the main thread
+    /// drives the solver's web view — the same split as `novel.webview`. Never on the main thread
+    /// itself, which would deadlock the solver; Apple TV installs no solver, so this answers nil
+    /// there and the check page is returned as it was.
+    private static func solveClearance(host: String, page: URL, within seconds: Double) -> CloudflareClearance? {
+        #if os(tvOS)
+        return nil
+        #else
+        guard !Thread.isMainThread, seconds > 3 else { return nil }
+        // The solver gives up at 55 seconds. Out of time before that, a search's check stops with it, while one the
+        // viewer may be answering goes on: its clearance is kept for the next try.
+        return awaitRelay(timeout: seconds, stops: { await CloudflareRelay.shared.searching }) {
+            await CloudflareRelay.shared.solve(host: host, url: page)
+        }
+        #endif
+    }
+
+    private static func awaitRelay<T: Sendable>(timeout: TimeInterval = 5, stops: (@Sendable () async -> Bool)? = nil,
+                                                _ work: @escaping @Sendable () async -> T?) -> T? {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = RelayAnswer<T>()
+        let task = Task { box.set(await work()); semaphore.signal() }
+        if semaphore.wait(timeout: .now() + timeout) == .success { return box.value }
+        if let stops { Task { if await stops() { task.cancel() } } } else { task.cancel() }
+        return nil
     }
 
     private static func reply(_ value: [String: Any]) -> String {
@@ -695,6 +867,16 @@ final class NovelStore: @unchecked Sendable {
         finished?.resume(); finished = nil
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        // Off-screen, but a page that tries to open its own app (bilibili://, kwai://) still escapes:
+        // without this, macOS pops its choose-an-application dialog over whatever the user is doing
+        // while book sources are checked in the background (#9169). Loading stays in the web view.
+        if let scheme = navigationAction.request.url?.scheme?.lowercased(), !["http", "https", "about", "blob", "data", "javascript"].contains(scheme) {
+            return decisionHandler(.cancel)
+        }
+        decisionHandler(.allow)
+    }
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
         if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse { status = response.statusCode }

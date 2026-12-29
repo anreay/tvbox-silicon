@@ -34,6 +34,25 @@ import Testing
     #expect(local.playlist.hasSuffix("parts/00002.ts\n#EXT-X-ENDLIST\n"))
 }
 
+@Test func downloadsLeaveOutTheAdsStreamingSkips() throws {
+    // #2320: Skip Ad Segments worked while streaming only, so a downloaded episode kept its ads.
+    let base = URL(string: "https://film.example/v/index.m3u8")!
+    func film(_ range: Range<Int>) -> String { range.map { "#EXTINF:10,\nseg\($0).ts\n" }.joined() }
+    func playlist(key: String = "") -> String {
+        "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + key + film(0..<20) + "#EXT-X-DISCONTINUITY\n#EXTINF:8,\nhttps://ads.example/a/1.ts\n#EXTINF:8,\nhttps://ads.example/a/2.ts\n"
+            + "#EXT-X-DISCONTINUITY\n" + film(20..<40) + "#EXT-X-ENDLIST\n"
+    }
+    let cleaned = try #require(HLS.withoutAds(playlist(), base: base))
+    let local = try HLS.localize(cleaned.text, base: base)
+    #expect(local.parts.count == 40 && local.parts.allSatisfy { $0.url.host() == "film.example" })
+    #expect(try HLS.localize(playlist(), base: base).parts.count == 42)
+    // With an IV of its own the film decrypts wherever its segments are; without one they stay where they were.
+    #expect(HLS.withoutAds(playlist(key: "#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\",IV=0x01\n"), base: base) != nil)
+    #expect(HLS.withoutAds(playlist(key: "#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n"), base: base) == nil)
+    // Nothing recognized: nothing changes.
+    #expect(HLS.withoutAds("#EXTM3U\n" + film(0..<40) + "#EXT-X-ENDLIST\n", base: base) == nil)
+}
+
 @Test func liveAndProtectedPlaylistsAreRefused() {
     let base = URL(string: "https://example.com/live.m3u8")!
     #expect(throws: TransferError.live) { try HLS.localize("#EXTM3U\n#EXTINF:6,\na.ts\n", base: base) }
@@ -117,6 +136,22 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(Transfer.fileExtension(bare, mime: "application/octet-stream", head: disc) == "iso")
     #expect(Transfer.fileExtension(URL(string: "https://drive.example/E03.iso")!, mime: "application/octet-stream") == "iso")
     #expect(Transfer.fileExtension(URL(string: "https://drive.example/movie.rmvb")!, mime: "") == "rmvb")
+}
+
+/// Saved as media.mp4 by a build before #5179: named for what it is when it is next played (#10557).
+@Test func aCachedDiscImageNamedMP4TakesItsOwnName() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "renamed-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let saved = folder.appending(path: "media.mp4")
+    try Data([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D]).write(to: saved)
+    #expect(DownloadLibrary.renamed("media.mp4", in: folder) == nil)
+    var disc = Data(count: DiscImage.headLength + 10)
+    disc.replaceSubrange(32_769..<32_774, with: Data("BEA01".utf8))
+    try disc.write(to: saved)
+    #expect(DownloadLibrary.renamed("media.mp4", in: folder) == "media.iso")
+    #expect(try Data(contentsOf: folder.appending(path: "media.iso")) == disc)
+    #expect(!FileManager.default.fileExists(atPath: saved.path))
 }
 
 @Test func savedLyricsReadBackTheSame() throws {
@@ -267,6 +302,78 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(library.localSelection(for: songs[0]) == nil)
     library.forgetMissing()
     #expect(library.items.map(\.id) == [songs[1].id])
+}
+
+/// #10483: a cached HLS song whose segments are packed MP3 merges into one media.mp3; packed AAC
+/// and encrypted lists stay as they are.
+@Test func packedMP3HLSSongMergesIntoOneFile() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "packed-mp3-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func cached(_ name: String, head: [UInt8], key: Bool = false) throws -> URL {
+        let folder = root.appending(path: name)
+        try FileManager.default.createDirectory(at: folder.appending(path: "parts"), withIntermediateDirectories: true)
+        let first = Data(head + [1, 2, 3]), second = Data(head + [4, 5])
+        try first.write(to: folder.appending(path: "parts/00000.ts"))
+        try second.write(to: folder.appending(path: "parts/00001.ts"))
+        let keyLine = key ? "#EXT-X-KEY:METHOD=AES-128,URI=\"parts/key-0.key\"\n" : ""
+        try Data("#EXTM3U\n\(keyLine)#EXTINF:5,\nparts/00000.ts\n#EXTINF:5,\nparts/00001.ts\n#EXT-X-ENDLIST\n".utf8)
+            .write(to: folder.appending(path: "index.m3u8"))
+        return folder
+    }
+    let mp3 = try cached("mp3", head: [0xFF, 0xFB, 0x90])
+    #expect(MusicDownloadLibrary.mergedPackedMP3(in: mp3) == "media.mp3")
+    #expect(try Data(contentsOf: mp3.appending(path: "media.mp3")) == Data([0xFF, 0xFB, 0x90, 1, 2, 3, 0xFF, 0xFB, 0x90, 4, 5]))
+    // The playlist stays until the list names the new file.
+    #expect(FileManager.default.fileExists(atPath: mp3.appending(path: "index.m3u8").path))
+    MusicDownloadLibrary.dropPlaylist(in: mp3)
+    #expect(!FileManager.default.fileExists(atPath: mp3.appending(path: "index.m3u8").path))
+    #expect(!FileManager.default.fileExists(atPath: mp3.appending(path: "parts").path))
+    // Both kinds may start with the ID3 tag HLS keeps the time in.
+    let tag: [UInt8] = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 2, 9, 9]
+    #expect(MusicDownloadLibrary.mergedPackedMP3(in: try cached("tagged-mp3", head: tag + [0xFF, 0xFB, 0x90])) == "media.mp3")
+    #expect(MusicDownloadLibrary.mergedPackedMP3(in: try cached("tagged-aac", head: tag + [0xFF, 0xF1, 0x50])) == nil)
+    let aac = try cached("aac", head: [0xFF, 0xF1, 0x50])
+    #expect(MusicDownloadLibrary.mergedPackedMP3(in: aac) == nil)
+    let encrypted = try cached("encrypted", head: [0xFF, 0xFB, 0x90], key: true)
+    #expect(MusicDownloadLibrary.mergedPackedMP3(in: encrypted) == nil)
+}
+
+
+/// Copies of one recording go but for the largest; songs that only share a name stay (#8875).
+@MainActor @Test func removingDuplicateSongsKeepsDifferentSongsOfTheSameName() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "music-duplicates-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func song(_ id: String, _ title: String, _ artists: [String], _ duration: Double?, _ size: Int) throws -> MusicDownload {
+        var track = MusicTrack(platform: .qq, songID: id, title: title, artists: artists)
+        track.duration = duration
+        let item = MusicDownload(track: track, created: Date(), status: .completed, media: "audio.flac")
+        let folder = root.appending(path: item.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: size).write(to: folder.appending(path: "audio.flac"))
+        return item
+    }
+    let items = [
+        try song("copy1", "Hello", ["A", "B"], 200, 10), try song("copy2", "HELLO", ["B", "A"], 201, 10),
+        try song("intro1", "Intro", ["A"], 60, 10), try song("intro2", "Intro", ["A"], 95, 10),
+        try song("nobody1", "Track 1", [], 100, 10), try song("nobody2", "Track 1", [], 100, 10),
+        try song("unknown1", "Night", ["A"], nil, 10), try song("unknown2", "Night", ["A"], nil, 10),
+    ]
+    try JSONEncoder().encode(items).write(to: root.appending(path: "music-downloads.json"))
+    let library = MusicDownloadLibrary(root: root)
+    #expect(library.completed.count == items.count)
+    // The player stops a song the listener removed (#9913), not one of which another copy is kept.
+    nonisolated(unsafe) var removed: [String] = []
+    let observer = NotificationCenter.default.addObserver(forName: MusicDownloadLibrary.removedNotification, object: library, queue: nil) {
+        removed += $0.userInfo?[MusicDownloadLibrary.removedIDsKey] as? [String] ?? []
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    #expect(library.removeDuplicates() == 1)
+    let left = Set(library.items.map(\.id))
+    #expect(left.isSuperset(of: items.dropFirst(2).map(\.id)))
+    #expect(library.duplicateIDs.isEmpty)
+    #expect(removed.isEmpty)
+    library.remove([items[2].id])
+    #expect(removed == [items[2].id])
 }
 
 /// Songs past the channels' request budgets wait in the queue, and hold back the songs after them, rather than failing
@@ -558,4 +665,51 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     for _ in 0..<200 where left() > 0 { try await Task.sleep(for: .milliseconds(25)) }
     #expect(left() == 0)
     #expect(files.fileExists(atPath: root.appending(path: "e2/0.ts").path))
+}
+
+/// #6438: a new download takes the quality playback would pick; one that has begun keeps its own, whatever is picked since.
+@MainActor @Test func downloadsFollowThePickedQualityAndKeepIt() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "downloads-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let suite = "downloadQuality." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let site = Site(key: "s", name: "S", type: 3, api: "csp_Test", raw: [:])
+    let items = [DownloadItem.Kind?.none, .file].enumerated().map { index, kind in
+        let episode = Episode(id: "\(index)", name: "\(index)", address: "https://example.com/\(index).mp4", flag: "line")
+        return DownloadItem(id: "q\(index)", title: "Show", episode: episode.name, poster: nil, posterHeaders: [:],
+                            source: DownloadSource(site: site, videoID: "v", episode: episode), created: Date(), status: .paused, kind: kind)
+    }
+    try JSONEncoder().encode(items).write(to: root.appending(path: "downloads.json"))
+    let library = DownloadLibrary(root: root, defaults: defaults)
+    let plan = PlaybackPlan(choices: [PlaybackChoice(id: 0, name: "4K", address: "a"), PlaybackChoice(id: 1, name: "1080P", address: "b")],
+                            headers: [:], group: "", requiresWebDetection: false)
+    RememberedQuality.remember("1080P", for: "s", defaults: defaults)
+    #expect(library.quality(for: items[0], in: plan)?.name == "1080P")
+    RememberedQuality.remember("4K", for: "s", defaults: defaults)
+    #expect(library.quality(for: items[0], in: plan)?.name == "1080P")
+    // Begun before the choice was kept: the source's first, as it was then.
+    RememberedQuality.remember("1080P", for: "s", defaults: defaults)
+    #expect(library.quality(for: items[1], in: plan)?.name == "4K")
+    // Kept across launches.
+    #expect(DownloadLibrary(root: root, defaults: defaults).items.first { $0.id == "q0" }?.choice == "1080P")
+}
+
+@Test func cachedSongsSearchAndSort() {
+    // #10257 / #10256: Cached Songs could neither be searched nor reordered.
+    func download(_ title: String, _ artist: String, _ album: String?, _ day: Double) -> MusicDownload {
+        var track = MusicTrack(platform: .qq, songID: title, title: title, artists: [artist])
+        track.album = album
+        var item = MusicDownload(track: track, created: Date(timeIntervalSince1970: day))
+        item.finished = Date(timeIntervalSince1970: day)
+        return item
+    }
+    let downloads = [download("别想他", "高进", nil, 30), download("Alpha", "Zed", "First", 10), download("Beta", "Ann", nil, 20)]
+    #expect(MusicDownloadSort.recentlySaved.applied(to: downloads).map(\.track.title) == ["别想他", "Beta", "Alpha"])
+    #expect(Array(MusicDownloadSort.title.applied(to: downloads).map(\.track.title).prefix(2)) == ["Alpha", "Beta"])
+    #expect(Array(MusicDownloadSort.artist.applied(to: downloads).map(\.track.title).prefix(2)) == ["Beta", "Alpha"])
+    #expect(MusicDownloadSort.recentlySaved.applied(to: downloads, query: "高进").map(\.track.title) == ["别想他"])
+    #expect(MusicDownloadSort.recentlySaved.applied(to: downloads, query: "first").map(\.track.title) == ["Alpha"])
+    #expect(MusicDownloadSort.recentlySaved.applied(to: downloads, query: "nothing").isEmpty)
 }

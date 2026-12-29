@@ -1,6 +1,6 @@
 import { parse } from '../args.mjs';
 import { openSubscription } from '../local.mjs';
-import { findSite, spiderURL, runtimeOf, kindOf, sniffSites } from '../subscription.mjs';
+import { findSite, spiderURL, runtimeOf, kindOf, sniffSites, isPrivateScript, PRIVATE_SCRIPT_MESSAGE } from '../subscription.mjs';
 import { createCaller } from '../callers.mjs';
 import { callTimeout, device, sandboxMode, printFailure } from './common.mjs';
 import { bold, dim, green, cyan, out, err } from '../log.mjs';
@@ -49,6 +49,7 @@ export default async function run(argv) {
         return 2;
     }
     await sniffSites([site], sub.origin);
+    if (isPrivateScript(site)) throw new Error(`${site.name ?? site.key} is ${PRIVATE_SCRIPT_MESSAGE}`);
     const comic = kindOf(site) === 'comic';
     if (!comic && ['init', 'explore', 'info', 'ep', 'settings', 'call'].includes(method)) throw new Error(`${method} is a Venera comic method; this source is a TVBox spider`);
     const params = comic ? comicParams(method, args) : paramsFor(method, args, options);
@@ -123,7 +124,7 @@ export function comicParams(method, args) {
         if (!args[0]) throw new Error('call needs a Venera path, e.g. yingxia run my.js call comic.loadInfo c1');
         return { method: 'call', sourcePath: args[0], args: args.slice(1).map(value => { try { return JSON.parse(value); } catch { return value; } }) };
     }
-    const arity = { init: [0, 0], explore: [0, 2], category: [1, 2], info: [1, 1], ep: [2, 2], settings: [0, 0] }[method];
+    const arity = { init: [0, 0], explore: [0, 2], category: [1, 2], search: [1, 1], info: [1, 1], ep: [2, 2], settings: [0, 0] }[method];
     if (arity) {
         if (args.length < arity[0]) throw new Error(`${method} needs ${arity[0]} argument${arity[0] === 1 ? '' : 's'} (yingxia run --help)`);
         noExtra(method, args, arity[1]);

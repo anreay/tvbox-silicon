@@ -78,6 +78,21 @@ public enum NovelLibrary {
         private var chapterCountAtRead: Int?
         /// When `newChapters` last grew: until another book is read after that, the book leads the shelf.
         public var newSince: Date?
+        /// A cover the reader picked from another source's copy of this book (#2046), in the
+        /// source's own cover form (`url,{"headers":…}`); nil reads the book's own cover.
+        public private(set) var coverOverride: String?
+        /// When the cover was picked or put back, so the later choice wins between devices: with the cover alone, one
+        /// put back on this device came back from another.
+        public private(set) var coverChosen: Date?
+        public mutating func chooseCover(_ cover: String?, at date: Date = Date()) {
+            coverOverride = cover?.isEmpty == true ? nil : cover
+            coverChosen = date
+        }
+        private mutating func takeCover(of other: ShelfBook) {
+            guard (other.coverChosen ?? .distantPast) > (coverChosen ?? .distantPast) else { return }
+            coverOverride = other.coverOverride
+            coverChosen = other.coverChosen
+        }
         /// One shelf entry per title and author, whichever source it is read from.
         public var id: String { book.match }
         public init(book: NovelBook, added: Date = Date(), chapterIndex: Int = 0, chapterTitle: String = "", chapterCount: Int = 0, position: Double = 0,
@@ -101,6 +116,15 @@ public enum NovelLibrary {
             newChapters = ((try? c.decodeIfPresent(Int.self, forKey: .newChapters)) ?? nil) ?? 0
             chapterCountAtRead = try? c.decodeIfPresent(Int.self, forKey: .chapterCountAtRead)
             newSince = (try? c.decodeIfPresent(Date.self, forKey: .newSince)) ?? nil
+            coverOverride = (try? c.decodeIfPresent(String.self, forKey: .coverOverride)) ?? nil
+            coverChosen = (try? c.decodeIfPresent(Date.self, forKey: .coverChosen)) ?? nil
+        }
+        /// The book as shown: with the picked cover over its source's own (#2046).
+        public var displayBook: NovelBook {
+            guard let coverOverride, !coverOverride.isEmpty else { return book }
+            var shown = book
+            shown.cover = coverOverride
+            return shown
         }
         public var started: Bool { chapterIndex > 0 || position > 0 || !chapterTitle.isEmpty }
         /// New chapters still ahead of the reading place: never more than the chapters after it, never below 0.
@@ -151,6 +175,7 @@ public enum NovelLibrary {
                 // Sync carries no contents. Match the bookmarks when the reader has the new source's chapters.
                 var entry = recent
                 entry.bookmarks = bookmarks
+                entry.takeCover(of: self)
                 return entry
             }
             var entry = self
@@ -166,6 +191,7 @@ public enum NovelLibrary {
             entry.newChapters = Self.unreadNew(max(newChapters, recent.newChapters), count: entry.chapterCount,
                                                chapterIndex: entry.chapterIndex)
             entry.newSince = entry.newChapters > 0 ? [newSince, recent.newSince].compactMap { $0 }.max() : nil
+            entry.takeCover(of: recent)
             return entry
         }
 
@@ -292,6 +318,31 @@ public enum NovelLibrary {
         return order + updated.map(\.entry)
     }
 
+    /// How the shelf is ordered (#8490): as it always was — recently read first, books with new
+    /// chapters woven in — or by title, author or when each was added, for a shelf long enough
+    /// that finding a book by its name beats finding it by when it was read.
+    public enum ShelfSort: String, CaseIterable, Sendable {
+        case recent, title, author, added
+    }
+
+    public static func sorted(_ shelf: [ShelfBook], by sort: ShelfSort) -> [ShelfBook] {
+        switch sort {
+        case .recent:
+            return shown(shelf)
+        case .title:
+            return shelf.sorted { $0.book.name.localizedStandardCompare($1.book.name) == .orderedAscending }
+        case .author:
+            return shelf.sorted {
+                let byAuthor = $0.book.author.localizedStandardCompare($1.book.author)
+                return byAuthor == .orderedSame
+                    ? $0.book.name.localizedStandardCompare($1.book.name) == .orderedAscending
+                    : byAuthor == .orderedAscending
+            }
+        case .added:
+            return shelf.sorted { $0.added > $1.added }
+        }
+    }
+
     /// The shelf as saved, without the second entry of a book saved twice under two spellings of its author, which
     /// now count as one (the first, most recent, is kept).
     public static func distinct(_ shelf: [ShelfBook]) -> [ShelfBook] {
@@ -318,9 +369,11 @@ public struct NovelBookmark: Codable, Hashable, Sendable, Identifiable {
     public var position: Double
     public var excerpt: String
     public var created: Date
-    public init(id: UUID = UUID(), chapterIndex: Int, chapterTitle: String, position: Double, excerpt: String, created: Date = Date()) {
+    /// What the reader wrote about the place (#7935). Optional, so shelves saved before it load as they are.
+    public var note: String?
+    public init(id: UUID = UUID(), chapterIndex: Int, chapterTitle: String, position: Double, excerpt: String, created: Date = Date(), note: String? = nil) {
         self.id = id; self.chapterIndex = chapterIndex; self.chapterTitle = chapterTitle
-        self.position = min(1, max(0, position)); self.excerpt = excerpt; self.created = created
+        self.position = min(1, max(0, position)); self.excerpt = excerpt; self.created = created; self.note = note
     }
 }
 
@@ -343,6 +396,61 @@ public enum NovelChapterMatch {
         return key(String(text[text.index(after: i)...]))
     }
 
+    /// The number a chapter title states, when it states one at its head: "第123章", "第十二章", "123",
+    /// "123 相遇". A number buried in a name ("第2章 2024年") isn't the chapter's.
+    static func chapterNumber(_ title: String) -> Int? {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            .map { character -> Character in
+                guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1,
+                      (0xFF10...0xFF19).contains(scalar.value) else { return character }
+                return Character(UnicodeScalar(scalar.value - 0xFF10 + 0x30)!)
+            }
+        let head = String(text)
+        if head.hasPrefix("第") {
+            let body = head.dropFirst()
+            let digits = body.prefix { $0.isASCII && $0.isNumber }
+            if !digits.isEmpty {
+                let rest = body.dropFirst(digits.count)
+                if let mark = rest.first, "章节回集话卷篇部幕段".contains(mark) { return Int(digits) }
+                return nil
+            }
+            let numerals = body.prefix { "一二三四五六七八九十百千万零〇两".contains($0) }
+            guard !numerals.isEmpty, let mark = body.dropFirst(numerals.count).first,
+                  "章节回集话卷篇部幕段".contains(mark) else { return nil }
+            return chineseNumber(String(numerals))
+        }
+        let digits = head.prefix { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty, digits.count <= 6 else { return nil }
+        let rest = head.dropFirst(digits.count)
+        // The whole title, or a number set off from its name: "123", "123 相遇", "123.相遇".
+        guard rest.isEmpty || rest.first.map({ $0.isWhitespace || ".、:：-—_·".contains($0) }) == true else { return nil }
+        return Int(digits)
+    }
+
+    /// Chinese numerals as chapter headings write them (第一百零三章); nil for a shape that isn't a number.
+    private static func chineseNumber(_ text: String) -> Int? {
+        let digits: [Character: Int] = ["零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                                        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        let places: [Character: Int] = ["十": 10, "百": 100, "千": 1000, "万": 10000]
+        var total = 0, pending: Int?
+        for character in text {
+            if let digit = digits[character] {
+                guard pending == nil || pending == 0 else { return nil }
+                pending = digit
+            } else if let place = places[character] {
+                if place == 10000 {
+                    guard total < 100_000 else { return nil }
+                    total = (total + (pending ?? 0)) * place
+                } else {
+                    total += (pending ?? 1) * place
+                }
+                pending = nil
+            } else { return nil }
+        }
+        let value = total + (pending ?? 0)
+        return value > 0 ? value : nil
+    }
+
     public static func index(title: String, index: Int, in chapters: [NovelChapter], clamp: Bool = true) -> Int? {
         let wanted = key(title)
         if !wanted.isEmpty {
@@ -354,6 +462,13 @@ public enum NovelChapterMatch {
             if !rest.isEmpty {
                 let sameName = chapters.filter { !$0.isVolume && strippedTitle($0.title) == rest }
                 if let nearest = sameName.min(by: { abs($0.index - index) < abs($1.index - index) }) { return nearest.index }
+            }
+            // A title that is only its number ("第123章", "123") has no name to match by, and the other
+            // source may write that number its own way ("123 相遇"): match the number itself, rather
+            // than the old place in the list, which volumes and prologues shift between sources.
+            if let number = chapterNumber(title) {
+                let sameNumber = chapters.filter { !$0.isVolume && chapterNumber($0.title) == number }
+                if let nearest = sameNumber.min(by: { abs($0.index - index) < abs($1.index - index) }) { return nearest.index }
             }
         }
         guard !chapters.isEmpty, clamp || chapters.indices.contains(index) else { return nil }
@@ -375,32 +490,36 @@ public struct NovelSearchHit: Sendable, Identifiable, Hashable {
         self.books = books
         name = NovelBook.normalized(books[0].name)
         author = NovelBook.normalizedAuthor(books[0].author)
-        id = name + "|" + author
+        // `match`, not name and author alone: an audiobook is another book than the text of the same
+        // title, so the two keep separate cards instead of merging into whichever arrived first.
+        id = books[0].match
     }
 }
 
-/// What a novel search matches: the title, or the author (#2974).
-public enum NovelSearchDimension: String, CaseIterable, Sendable {
+/// What a book or comic search matches: the title, or the author (#2974, #10039).
+public enum CatalogSearchDimension: String, CaseIterable, Sendable {
     case title, author
 }
 
-/// How closely a novel search filters the answers a source returns.
-public enum NovelSearchMode: String, CaseIterable, Sendable {
+/// How closely a book or comic search filters the answers a source returns.
+public enum CatalogSearchMode: String, CaseIterable, Sendable {
     case fuzzy, exact
 }
 
-/// Pure matching policy shared by novel search and its tests.
-public struct NovelSearchMatcher: Sendable {
+/// Pure matching policy shared by the book and comic searches and their tests (#10039): the comic search
+/// page offers the same Title/Author and Fuzzy/Exact choices as the book one, and a comic's subtitle
+/// (often its author) stands where a book's author does.
+public struct CatalogSearchMatcher: Sendable {
     private let keyword: String
     private let normalizedKeyword: String
-    private let dimension: NovelSearchDimension
-    private let mode: NovelSearchMode
+    private let dimension: CatalogSearchDimension
+    private let mode: CatalogSearchMode
 
-    public init(keyword: String, dimension: NovelSearchDimension, mode: NovelSearchMode) {
+    public init(keyword: String, dimension: CatalogSearchDimension, mode: CatalogSearchMode) {
         self.init(keyword: keyword, normalizedKeyword: NovelBook.normalized(keyword), dimension: dimension, mode: mode)
     }
 
-    init(keyword: String, normalizedKeyword: String, dimension: NovelSearchDimension, mode: NovelSearchMode) {
+    init(keyword: String, normalizedKeyword: String, dimension: CatalogSearchDimension, mode: CatalogSearchMode) {
         self.keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         self.normalizedKeyword = normalizedKeyword
         self.dimension = dimension
@@ -434,6 +553,13 @@ public struct NovelSearchMatcher: Sendable {
         self.receive = receive
     }
 
+    /// Check one book behind an opening that did not wait for it, unless already checked or queued.
+    public func start(_ book: NovelBook) {
+        guard !NovelLibrary.isLocal(book) else { return }
+        if let index = pending.firstIndex(where: { $0.id == book.id }) { pending.remove(at: index) }
+        check(book)
+    }
+
     public func start(_ shelf: [NovelLibrary.ShelfBook]) {
         // Re-entering while a slow source is running may bring new books or sources.
         if running.isEmpty { started.removeAll() }
@@ -454,6 +580,20 @@ public struct NovelSearchMatcher: Sendable {
             guard let chapters = try? await fetch(book), !chapters.isEmpty else { return nil }
             receive(book, chapters)
             return chapters
+        }
+    }
+
+    /// Asks every book again, even one this visit already checked, and returns once all of them have answered.
+    public func restart(_ shelf: [NovelLibrary.ShelfBook]) async {
+        let books = shelf.map(\.book).filter { !NovelLibrary.isLocal($0) }
+        let again = Set(books.map(\.id))
+        started.subtract(again)
+        // Books still queued keep their place; the rest go to the back of the queue.
+        let queued = Set(pending.map(\.id))
+        pending += books.reversed().filter { !queued.contains($0.id) && running[$0.id] == nil }
+        fill()
+        while !Task.isCancelled, let task = running.values.first {
+            _ = await task.value
         }
     }
 
@@ -500,6 +640,11 @@ public actor NovelBooks {
         let began = Date()
         return AsyncStream { continuation in
             let task = Task {
+                // While the search runs, Cloudflare checks its sources trigger stay out of sight
+                // (#8126): they pass silently or that source fails this search, instead of each
+                // site's human check coming forward in turn. Book sources answer checks in
+                // NovelHTTP now, so the relay has to know a search is running.
+                await CloudflareRelay.shared.searchBegan()
                 await withTaskGroup(of: (NovelSource, Result<[NovelBook], Error>).self) { group in
                     var queue = sources[...]
                     func next() -> Bool {
@@ -517,6 +662,7 @@ public actor NovelBooks {
                         _ = next()
                     }
                 }
+                await CloudflareRelay.shared.searchEnded()
                 continuation.finish()
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(began))
                 Diagnostics.shared.record(.info, "novel.search", "sources=\(sources.count) width=\(width) elapsed=\(seconds)s")
@@ -530,12 +676,12 @@ public actor NovelBooks {
     /// dimension (#2974), only answers whose author matches are kept, and the rank is by author match instead: a
     /// source's search takes only one keyword, so the client can only filter what the sources return for it.
     public nonisolated static func merge(_ found: [NovelBook], into hits: inout [NovelSearchHit], keyword: String,
-                                         dimension: NovelSearchDimension = .title, mode: NovelSearchMode = .fuzzy) {
+                                         dimension: CatalogSearchDimension = .title, mode: CatalogSearchMode = .fuzzy) {
         // This runs on the main thread after every source's answer. Each title is normalized once, not again for every
         // comparison: with a few thousand results from a few hundred sources that took seconds per answer, and the
         // watchdog ended the app (1b60dff9c5c8).
         let wanted = NovelBook.normalized(keyword)
-        let matcher = NovelSearchMatcher(keyword: keyword, normalizedKeyword: wanted, dimension: dimension, mode: mode)
+        let matcher = CatalogSearchMatcher(keyword: keyword, normalizedKeyword: wanted, dimension: dimension, mode: mode)
         var position = Dictionary(hits.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
         for book in found where !book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !book.url.isEmpty
             && matcher.matches(name: book.name, author: book.author) {
@@ -576,11 +722,30 @@ public actor NovelBooks {
 
     // MARK: Explore
 
+    /// The explore lists as last seen (#2121), to show while `exploreKinds` asks the source; nil in incognito.
+    public func keptExploreKinds(_ sourceKey: String) async -> [NovelExploreKind]? {
+        guard Incognito.remembers(.novels), let source = try? await Self.source(sourceKey) else { return nil }
+        return NovelExploreCache.shared.read("kinds\n" + sourceKey, revision: source.revision)
+    }
+    /// An explore list's first page as last seen, to show while `explore` asks the source; nil in incognito.
+    public func keptExplore(_ sourceKey: String, url: String) async -> [NovelBook]? {
+        guard Incognito.remembers(.novels), let source = try? await Self.source(sourceKey) else { return nil }
+        return NovelExploreCache.shared.read("list\n" + sourceKey + "\n" + url, revision: source.revision)
+    }
+
     public func exploreKinds(_ sourceKey: String) async throws -> [NovelExploreKind] {
-        try await NovelRuntime.shared.exploreKinds(Self.source(sourceKey))
+        let source = try await Self.source(sourceKey)
+        let kinds = try await NovelRuntime.shared.exploreKinds(source)
+        if !kinds.isEmpty, Incognito.remembers(.novels) { NovelExploreCache.shared.write(kinds, "kinds\n" + sourceKey, revision: source.revision) }
+        return kinds
     }
     public func explore(_ sourceKey: String, url: String, page: Int) async throws -> [NovelBook] {
-        try await NovelRuntime.shared.explore(Self.source(sourceKey), url: url, page: page)
+        let source = try await Self.source(sourceKey)
+        let books = try await NovelRuntime.shared.explore(source, url: url, page: page)
+        if page == 1, !books.isEmpty, Incognito.remembers(.novels) {
+            NovelExploreCache.shared.write(books, "list\n" + sourceKey + "\n" + url, revision: source.revision)
+        }
+        return books
     }
 
     // MARK: Local books
@@ -739,7 +904,7 @@ public actor NovelBooks {
     /// A chapter's text, saved once read. `chapters` is the table of contents it belongs to (for the next chapter's
     /// address, which some sources' paging needs). When the network answers nothing, a copy already saved (#1816)
     /// is read instead: a downloaded book still turns its pages offline.
-    public func content(_ book: NovelBook, chapters: [NovelChapter], index: Int, refresh: Bool = false) async throws -> NovelContent {
+    public func content(_ book: NovelBook, chapters: [NovelChapter], index: Int, refresh: Bool = false, pooled: Bool = false) async throws -> NovelContent {
         guard chapters.indices.contains(index) else { throw TVError.unsupported(L10n.text("This chapter is not in the table of contents.")) }
         let chapter = chapters[index]
         let file = Self.contentFile(book, chapter)
@@ -757,7 +922,9 @@ public actor NovelBooks {
         let task = Task { () throws -> NovelContent in
             do {
                 let source = try await Self.source(book.sourceKey)
-                var content = try await NovelRuntime.shared.content(source, book: book, chapter: chapter, next: next)
+                var content = pooled
+                    ? try await NovelRuntime.shared.downloadContent(source, book: book, chapter: chapter, next: next)
+                    : try await NovelRuntime.shared.content(source, book: book, chapter: chapter, next: next)
                 if content.title.isEmpty { content.title = chapter.title }
                 guard !content.paragraphs.isEmpty else { throw TVError.unsupported(L10n.text("The source returned an empty chapter.")) }
                 try? FileManager.default.createDirectory(at: Self.folder(book), withIntermediateDirectories: true)
@@ -776,29 +943,135 @@ public actor NovelBooks {
         return content
     }
 
-    /// Saves the chapters in `indexes` (skipping the already-on-disk ones) so the book reads with no network (#1816).
-    /// A quiet read, like `prefetch`: failures on one chapter do not stop the rest. Returns how many it saved.
-    public func downloadChapters(_ book: NovelBook, chapters: [NovelChapter], _ indexes: [Int]) async -> Int {
-        var saved = 0
-        for index in indexes where chapters.indices.contains(index) {
-            guard !chapters[index].isVolume else { continue }
-            if hasContent(book, chapters[index]) { continue }
-            do {
-                let text = try await content(book, chapters: chapters, index: index)
-                if let images = text.images { await NovelLibrary.fetchImages(book, images) }
-                saved += 1
-            } catch {
-                continue
-            }
-        }
-        return saved
+    /// Chapters fetched at once by downloads, however many run: a site is asked no harder for two books than for one.
+    static let downloadLanes = 4
+    /// Chapters in a row that fail before a download gives up on its source. More than the lanes: the app stopping off
+    /// screen fails every chapter under way at once, and that alone must not end the book.
+    static let downloadFailures = 5
+    private var freeLanes = NovelBooks.downloadLanes
+    private var laneWaiters: [CheckedContinuation<Void, Never>] = []
+    /// When the next chapter of a paced source may start, by source: the pace is between starts, so the
+    /// time a chapter takes counts towards it.
+    private var pacedStarts: [String: ContinuousClock.Instant] = [:]
+
+    /// A paced chapter's start: now, or when the previous chapter's interval runs out.
+    static func paceStart(after previous: ContinuousClock.Instant?, now: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        guard let previous, previous > now else { return now }
+        return previous
     }
 
-    /// How many of `chapters` are saved for reading offline, read from one listing of the book's folder.
-    public func savedCount(_ book: NovelBook, chapters: [NovelChapter]) -> Int {
+    /// Books this chapter's start and says how long to wait for it. Booking is one actor step, so chapters
+    /// asking together take successive slots instead of all waking at once.
+    private func paceWait(sourceKey: String, interval: Duration) -> Duration {
+        let now = ContinuousClock.now
+        let start = Self.paceStart(after: pacedStarts[sourceKey], now: now)
+        pacedStarts[sourceKey] = start + interval
+        return now.duration(to: start)
+    }
+    /// A chapter that waited for a lane after its pace starts later than booked, so the next one is put off with it.
+    private func paceStarted(sourceKey: String, interval: Duration) {
+        pacedStarts[sourceKey] = max(pacedStarts[sourceKey] ?? .now, .now + interval)
+    }
+
+    private func takeLane() async {
+        if freeLanes > 0 { freeLanes -= 1; return }
+        await withCheckedContinuation { laneWaiters.append($0) }
+    }
+    private func leaveLane() {
+        if laneWaiters.isEmpty { freeLanes += 1 } else { laneWaiters.removeFirst().resume() }
+    }
+
+    /// What a download did: chapters saved, chapters it tried and couldn't get, and whether it gave up on the source.
+    public struct Download: Equatable, Sendable {
+        public var saved = 0, failed = 0, stopped = false
+    }
+    /// How one chapter of a download ended. `signedIn`: only the reading runtime, which holds the sign-in, got it.
+    enum DownloadStep: Sendable { case saved, signedIn, failed, cancelled }
+
+    /// Saves the chapters in `indexes` (skipping the already-on-disk ones) so the book reads with no network (#1816).
+    /// A quiet read, like `prefetch`: a chapter that fails does not stop the rest, a run of them does.
+    /// Chapters are fetched `downloadLanes` at a time through the pooled runtimes; a source that sets its own pace
+    /// (`concurrentRate`) has its chapters start at that pace, as many at once as it allows (`requestOverlap`).
+    /// A source that signs in may keep the session in its reading runtime only: a chapter the pool can't get is asked
+    /// there, and once that helps the rest go there too.
+    /// `progress` is told how many of the chapters it set out to fetch are settled (saved or failed) and how many
+    /// there are. Cancelling the caller's task stops it after the chapters under way.
+    @discardableResult
+    public func downloadChapters(_ book: NovelBook, chapters: [NovelChapter], _ indexes: [Int],
+                                 progress: (@MainActor @Sendable (Int, Int) -> Void)? = nil) async -> Download {
+        var seen = Set<Int>()
+        let wanted = indexes.filter { chapters.indices.contains($0) && !chapters[$0].isVolume && !hasContent(book, chapters[$0]) && seen.insert($0).inserted }
+        let source = try? await Self.source(book.sourceKey)
+        let pace = source?.requestInterval, signsIn = source?.signsIn == true
+        return await Self.download(wanted, lanes: pace == nil ? Self.downloadLanes : source?.requestOverlap ?? 1, progress: progress) { index, reading in
+            // The pace is waited out before taking a lane, so a chapter holding its slot does not hold
+            // one of the shared lanes away from other books while it waits.
+            if let pace {
+                let wait = await self.paceWait(sourceKey: book.sourceKey, interval: pace)
+                if wait > .zero { try? await Task.sleep(for: wait) }
+            }
+            await self.takeLane()
+            if let pace { await self.paceStarted(sourceKey: book.sourceKey, interval: pace) }
+            let step = await self.downloadChapter(book, chapters: chapters, index: index, reading: reading, signsIn: signsIn)
+            await self.leaveLane()
+            return step
+        }
+    }
+
+    private func downloadChapter(_ book: NovelBook, chapters: [NovelChapter], index: Int, reading: Bool, signsIn: Bool) async -> DownloadStep {
+        guard !Task.isCancelled else { return .cancelled }
+        var step = DownloadStep.saved
+        var text = try? await content(book, chapters: chapters, index: index, pooled: !reading)
+        if text == nil, !reading, signsIn, !Task.isCancelled {
+            text = try? await content(book, chapters: chapters, index: index)
+            step = .signedIn
+        }
+        guard let text else { return Task.isCancelled ? .cancelled : .failed }
+        if let images = text.images { await NovelLibrary.fetchImages(book, images) }
+        return step
+    }
+
+    /// The order of a download, apart from what fetches: `fetch` gets a chapter and whether to use the reading runtime.
+    static func download(_ wanted: [Int], lanes: Int, progress: (@MainActor @Sendable (Int, Int) -> Void)? = nil,
+                         fetch: @escaping @Sendable (Int, Bool) async -> DownloadStep) async -> Download {
+        await progress?(0, wanted.count)
+        var result = Download(), settled = 0, failuresInARow = 0, reading = false
+        await withTaskGroup(of: DownloadStep.self) { group in
+            var next = wanted.makeIterator()
+            func add() {
+                guard !Task.isCancelled, !result.stopped, let index = next.next() else { return }
+                group.addTask { [reading] in await fetch(index, reading) }
+            }
+            for _ in 0..<max(1, lanes) { add() }
+            while let step = await group.next() {
+                switch step {
+                case .saved, .signedIn:
+                    result.saved += 1; failuresInARow = 0
+                    if step == .signedIn { reading = true }
+                case .failed:
+                    result.failed += 1; failuresInARow += 1
+                    if failuresInARow >= downloadFailures { result.stopped = true }
+                case .cancelled: continue
+                }
+                settled += 1
+                await progress?(settled, wanted.count)
+                add()
+            }
+        }
+        return result
+    }
+
+    /// Which of `chapters` (by position in it) are saved for reading offline, read from one listing
+    /// of the book's folder.
+    public func savedIndexes(_ book: NovelBook, chapters: [NovelChapter]) -> Set<Int> {
         let names = Set((try? FileManager.default.contentsOfDirectory(atPath: Self.folder(book).path)) ?? [])
-        guard !names.isEmpty else { return 0 }
-        return chapters.filter { !$0.isVolume && names.contains(Self.contentFile(book, $0).lastPathComponent) }.count
+        guard !names.isEmpty else { return [] }
+        return Set(chapters.enumerated().filter { !$0.element.isVolume && names.contains(Self.contentFile(book, $0.element).lastPathComponent) }.map(\.offset))
+    }
+
+    /// How many of `chapters` are saved for reading offline.
+    public func savedCount(_ book: NovelBook, chapters: [NovelChapter]) -> Int {
+        savedIndexes(book, chapters: chapters).count
     }
 
     /// Reads the next few chapters ahead, quietly, so turning to them is instant.

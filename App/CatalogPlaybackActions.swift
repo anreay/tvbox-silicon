@@ -64,6 +64,27 @@ struct CatalogPlaybackItems<Middle: View>: View {
     var list = false
     @ViewBuilder var middle: () -> Middle
     @Environment(Store.self) private var store
+    @State private var precacheSnapshot: StreamPrecache.Progress?
+    @State private var snapshotOwner: UUID?
+
+    private var progressOwner: UUID? {
+        guard list, store.autoPlayNext, store.precacheNext else { return nil }
+        return store.precacheProgressID(after: channel)
+    }
+
+    private func observeProgress(_ owner: UUID?) async {
+        guard !Task.isCancelled, progressOwner == owner else { return }
+        precacheSnapshot = nil
+        snapshotOwner = owner
+        guard let owner else { return }
+        while !Task.isCancelled {
+            let progress = await StreamPrecache.shared.progress(for: owner)
+            guard !Task.isCancelled, progressOwner == owner else { return }
+            precacheSnapshot = progress
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+        }
+    }
 
     var body: some View {
         if channel.historyContext != nil {
@@ -71,10 +92,12 @@ struct CatalogPlaybackItems<Middle: View>: View {
                 Toggle(isOn: Binding(get: { store.autoPlayNext }, set: { store.autoPlayNext = $0 })) {
                     Label(L10n.text("Auto-play next episode"), menuIcon: "forward.end")
                 }
+                .settingsSwitch()
                 if store.autoPlayNext {
                     Toggle(isOn: Binding(get: { store.precacheNext }, set: { store.precacheNext = $0 })) {
                         Label(L10n.text("Precache next episode"), menuIcon: "arrow.down.circle")
                     }
+                    .settingsSwitch()
                     // Submenus with their titles and the current choice: inline, a menu showed only "50 MB" and
                     // "50%" rows with nothing saying what they were (12-02).
                     if store.precacheNext && list {
@@ -82,12 +105,28 @@ struct CatalogPlaybackItems<Middle: View>: View {
                             ForEach(StreamPrecache.minuteChoices, id: \.self) { minutes in Text(L10n.text("%lld min", minutes)).tag(minutes) }
                         } label: { Label(L10n.text("Precache Size"), menuIcon: "internaldrive") }
                         .pickerStyle(.menu)
+                        Picker(selection: Binding(get: { store.precacheCapMegabytes },
+                                                  set: { store.precacheCapMegabytes = $0 })) {
+                            ForEach(StreamPrecache.capChoices, id: \.self) { cap in
+                                Text(cap == 0 ? L10n.text("No Limit") : L10n.text("%lld MB", cap)).tag(cap)
+                            }
+                        } label: { Label(L10n.text("Precache Limit"), menuIcon: "internaldrive") }
+                        .pickerStyle(.menu)
                         Picker(selection: Binding(get: { store.precacheProgress }, set: { store.precacheProgress = $0 })) {
                             ForEach(Store.precacheProgressOptions, id: \.self) { percent in
                                 Text(L10n.text("When %@ has played", "\(percent)%")).tag(percent)
                             }
                         } label: { Label(L10n.text("Start Precaching"), menuIcon: "clock") }
                         .pickerStyle(.menu)
+                        .task(id: progressOwner) { await observeProgress(progressOwner) }
+                        if let owner = progressOwner, snapshotOwner == owner, let progress = precacheSnapshot {
+                            ProgressView(value: Double(progress.downloadedBytes), total: Double(progress.totalBytes)) {
+                                Text(L10n.text("Downloading… %@ of %@",
+                                               ByteCountFormatter.string(fromByteCount: progress.downloadedBytes, countStyle: .file),
+                                               ByteCountFormatter.string(fromByteCount: progress.totalBytes, countStyle: .file)))
+                            }
+                            .accessibilityIdentifier("player.precacheProgress")
+                        }
                     } else if store.precacheNext {
                         Menu {
                             // In minutes of video (#4166), as the episode playing reads them; its own size isn't known yet.
@@ -97,6 +136,22 @@ struct CatalogPlaybackItems<Middle: View>: View {
                             .pickerStyle(.inline)
                         } label: {
                             Label { Text(L10n.text("Precache Size")); Text(L10n.text("%lld min", store.precacheMinutes)) } icon: { MenuIcon.image("internaldrive") }
+                        }
+                        Menu {
+                            Picker(L10n.text("Precache Limit"),
+                                   selection: Binding(get: { store.precacheCapMegabytes },
+                                                      set: { store.precacheCapMegabytes = $0 })) {
+                                ForEach(StreamPrecache.capChoices, id: \.self) { cap in
+                                    Text(cap == 0 ? L10n.text("No Limit") : L10n.text("%lld MB", cap)).tag(cap)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Label {
+                                Text(L10n.text("Precache Limit"))
+                                Text(store.precacheCapMegabytes == 0 ? L10n.text("No Limit")
+                                     : L10n.text("%lld MB", store.precacheCapMegabytes))
+                            } icon: { MenuIcon.image("internaldrive") }
                         }
                         Menu {
                             Picker(L10n.text("Start Precaching"), selection: Binding(get: { store.precacheProgress }, set: { store.precacheProgress = $0 })) {
@@ -261,10 +316,31 @@ extension View {
     /// The Mac's sheets keep the window's appearance, as before.
     @ViewBuilder func playerSheet() -> some View {
         #if os(iOS)
-        preferredColorScheme(.dark)
+        preferredColorScheme(.dark).playerSheetStatusBar()
         #else
         self
         #endif
     }
 }
+
+#if os(iOS)
+extension EnvironmentValues {
+    /// Inside the full-screen player, which hides the status bar.
+    @Entry var playerHidesStatusBar = false
+}
+
+extension View {
+    /// A sheet over the full-screen player hides the status bar as the player does. Dragged to the top on an iPad, the
+    /// sheet has a say in it: the bar came back, moved the sheet's safe area and with it the sheet, which gave the say
+    /// back to the player, and the two never settled: the app froze (#9901, read from its watchdog reports).
+    func playerSheetStatusBar() -> some View { modifier(PlayerSheetStatusBar()) }
+}
+
+private struct PlayerSheetStatusBar: ViewModifier {
+    @Environment(\.playerHidesStatusBar) private var hidden
+    func body(content: Content) -> some View {
+        content.statusBarHidden(hidden && UIDevice.current.userInterfaceIdiom == .pad)
+    }
+}
+#endif
 #endif

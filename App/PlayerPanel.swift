@@ -1,12 +1,37 @@
 import SwiftUI
 import TVCore
 
+/// Where a docked panel's strips of chips are on screen: a swipe back along one scrolls it, and must not put the panel
+/// away with it (`PlayerPanelDocking`).
+@MainActor final class PlayerPanelStrips {
+    var frames: [UUID: CGRect] = [:]
+}
+
+extension EnvironmentValues {
+    /// Nil outside a docked panel.
+    @Entry var playerPanelStrips: PlayerPanelStrips? = nil
+}
+
+/// On a strip that scrolls sideways (`SourceStrip`): tells the docked panel it is in, if any, where it is.
+struct PlayerPanelStripPlace: ViewModifier {
+    @Environment(\.playerPanelStrips) private var strips
+    @State private var id = UUID()
+    func body(content: Content) -> some View {
+        if let strips {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { strips.frames[id] = $0 }
+                .onDisappear { strips.frames[id] = nil }
+        } else {
+            content
+        }
+    }
+}
+
 #if os(iOS)
 
 /// A page of the player panel (`PlayerPanel`): what one of its root rows or tiles opens. One level under the root, never
 /// deeper; a choice on a page is a list on that page, not another menu.
 enum PlayerPanelPage: Hashable {
-    case source, audio, subtitles, danmaku, picture, skip, episodes, engine, info, speed, sleep
+    case source, audio, subtitles, danmaku, picture, size, skip, episodes, engine, info, speed, sleep
 
     var title: String {
         switch self {
@@ -15,8 +40,9 @@ enum PlayerPanelPage: Hashable {
         case .subtitles: L10n.text("Subtitles")
         case .danmaku: L10n.text("Danmaku")
         case .picture: L10n.text("Picture")
+        case .size: L10n.text("Picture Size")
         case .skip: L10n.text("Skip intro / outro")
-        case .episodes: L10n.text("Episodes")
+        case .episodes: L10n.text("Episodes & Precache")
         case .engine: L10n.text("Player Engine")
         case .info: L10n.text("On-Screen Info")
         case .speed: L10n.text("Playback Speed")
@@ -28,7 +54,7 @@ enum PlayerPanelPage: Hashable {
 /// A sheet or prompt the player itself presents for the panel, once the panel is out of the way: on an iPhone held
 /// upright the panel is a sheet, and a second sheet can't open over it.
 enum PlayerPanelAction {
-    case episodes, sources, danmakuList, danmakuSettings, subtitleSettings, skipTimes
+    case episodes, sources, sendDanmaku, danmakuList, danmakuSettings, subtitleSettings, skipTimes
     case sync(SyncKind?)
     case addSubtitleFile(ExternalSubtitles.Slot), addSubtitleAddress(ExternalSubtitles.Slot), searchSubtitles(ExternalSubtitles.Slot)
     case tvSignIn(CloudDriveQRLogin.Drive)
@@ -63,15 +89,25 @@ struct PlayerPanel: View {
     /// This title's size, owned by the player (#8257).
     @Binding var videoFill: VideoFill
     @Binding var pictureAspect: PictureAspect
+    @StoredSetting(PictureShift.key) private var pictureShift = 0.0
+    // The same two settings as Playback Settings and MobilePlayer, not a separate player preference.
+    @StoredSetting(PictureLevel.key) private var slidesLevels = true
+    @StoredSetting(PictureSlide.episodesKey) private var slidesEpisodes = false
+    @StoredSetting(PictureSlide.rightEpisodesKey) private var slidesRightEpisodes = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
     @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     @StoredSetting(PlaybackTags.key) private var showsTags = true
     @StoredSetting(PlaybackTags.alwaysKey) private var alwaysShowsTags = false
+    @StoredSetting(PlaybackTags.cornerKey) private var tagsCorner = ""
     @StoredSetting(PlayerStatusBadge.key) private var showsStatus = true
     @StoredSetting(BatteryPercentage.key) private var batteryPercentage = false
     @StoredSetting(ConnectionStatus.key) private var showsNetworkType = false
     @StoredSetting(PlayerStatusBadge.alwaysKey) private var alwaysShowsStatus = false
+    @StoredSetting(PlayerStatusBadge.hourlyKey) private var hourlyShowsStatus = false
     @StoredSetting(PlayerStatusBadge.transparentKey) private var transparentStatus = false
+    @StoredSetting(PlayerStatusBadge.compactKey) private var compactStatus = false
+    @StoredSetting(NetworkSpeedReadout.alwaysKey) private var alwaysShowsNetworkSpeed = NetworkSpeedReadout.alwaysStandard
+    @StoredSetting(PlayerStatusBadge.topLeftKey) private var statusOnTopLeft = false
     @AppStorage(DanmakuArea.key) private var danmakuArea = DanmakuArea.standard
 
     init(channel: Channel, session: PlaybackSession, inline: Bool, docked: Bool, start: PlayerPanelPage?,
@@ -109,6 +145,8 @@ struct PlayerPanel: View {
         }
         .animation(.smooth(duration: 0.3), value: page)
         .environment(\.colorScheme, .dark)
+        // A container of its own: without it the name went onto the header's buttons over theirs, Close's among them.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("player.panel")
     }
 
@@ -169,21 +207,18 @@ struct PlayerPanel: View {
             }
             .disabled(previous.busy)
         }
+        // Both open the choices, as Sleep Timer does: going through them a tap at a time ran past the one wanted (#9155).
         PlayerPanelTile(symbol: "arrow.up.left.and.arrow.down.right", tint: .indigo, title: videoFill.title,
                         name: L10n.text("Picture Size"), value: videoFill.title, on: videoFill != .fit) {
-            videoFill = videoFill.nextSize
+            page = .size
         }
         .accessibilityIdentifier("player.panel.pictureSize")
         PlayerPanelTile(symbol: "aspectratio", tint: .indigo, title: pictureAspect.title,
                         name: L10n.text("Picture Aspect Ratio"), value: pictureAspect.title, on: pictureAspect != .original) {
-            let all = PictureAspect.allCases
-            pictureAspect = all[((all.firstIndex(of: pictureAspect) ?? 0) + 1) % all.count]
+            page = .size
         }
         .accessibilityIdentifier("player.panel.aspect")
-        let timer = SleepTimer.shared
-        PlayerPanelTile(symbol: "moon.zzz", tint: .cyan, title: sleepTitle(timer), name: L10n.text("Sleep Timer"),
-                        value: timer.status(item: .episode), on: timer.isOn) { page = .sleep }
-            .accessibilityIdentifier("player.panel.sleepTimer")
+        sleepTimerTile
         if VideoEnhancement.offered && VideoEnhancement.canSmooth {
             PlayerPanelTile(symbol: "film.stack", tint: .indigo, title: L10n.text("Smooth Motion"), toggle: smoothsVideo) {
                 smoothsVideo.toggle()
@@ -215,6 +250,24 @@ struct PlayerPanel: View {
                 store.favorites.toggle(item)
             }
         }
+    }
+
+    /// The panel is reachable from both control styles, including small inline/live players.
+    @ViewBuilder private var sleepTimerTile: some View {
+        let timer = SleepTimer.shared
+        if case .at = timer.mode {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                sleepTimerTile(timer, title: timer.remaining(at: context.date) ?? sleepTitle(timer))
+            }
+        } else {
+            sleepTimerTile(timer, title: sleepTitle(timer))
+        }
+    }
+
+    private func sleepTimerTile(_ timer: SleepTimer, title: String) -> some View {
+        PlayerPanelTile(symbol: "moon.zzz", tint: .cyan, title: title, name: L10n.text("Sleep Timer"),
+                        value: timer.isOn ? title : timer.status(item: .episode), on: timer.isOn) { page = .sleep }
+            .accessibilityIdentifier("player.panel.sleepTimer")
     }
 
     /// Sleep Timer's tile: its name while off, else what it was set to ("30 Minutes", "End of Episode").
@@ -281,12 +334,17 @@ struct PlayerPanel: View {
         case .subtitles: subtitlesPage
         case .danmaku: danmakuPage
         case .picture: picturePage
+        case .size: form { sizePickers }
         case .skip: skipPage
         case .episodes: form { CatalogPlaybackItems(channel: channel, session: session, list: true) { EmptyView() } }
         case .engine: form { PlayerEngineMenu(session: session, inline: true) }
         case .info: infoPage
         case .speed: speedPage
-        case .sleep: form { SleepTimerMenu(item: .episode, offersEnd: !session.isLive, inline: true) }
+        case .sleep:
+            form {
+                VideoSleepTimerCountdown()
+                SleepTimerMenu(item: .episode, offersEnd: !session.isLive, inline: true)
+            }
         }
     }
 
@@ -317,9 +375,10 @@ struct PlayerPanel: View {
             }
             // A live channel's lines (#6593).
             if session.lines.count > 1 {
+                let names = store.lineNames(session.lines, of: channel)
                 Picker(L10n.text("Lines"), selection: Binding(get: { session.line }, set: { session.choose(line: $0) })) {
-                    ForEach(session.lines.indices, id: \.self) { index in
-                        Text(L10n.text("Line %@", "\(index + 1)")).tag(index)
+                    ForEach(names.indices, id: \.self) { index in
+                        Text(names[index]).tag(index)
                     }
                 }
                 .pickerStyle(.inline)
@@ -342,10 +401,12 @@ struct PlayerPanel: View {
     private var subtitlesPage: some View {
         let subtitles = session.externalSubtitles
         return form {
-            EmbeddedSubtitlePicker(session: session)
+            // Each set is named once: this one here, the second line's over its own tracks (#10514).
+            EmbeddedSubtitlePicker(session: session, title: L10n.text("Primary Subtitles"))
             ExternalSubtitleMenu(subtitles: subtitles, addFile: { perform(.addSubtitleFile(.primary)) },
                                  addAddress: { perform(.addSubtitleAddress(.primary)) },
-                                 searchOnline: { perform(.searchSubtitles(.primary)) })
+                                 searchOnline: { perform(.searchSubtitles(.primary)) },
+                                 heading: EmbeddedSubtitlePicker.shows(session) ? nil : L10n.text("Primary Subtitles"))
             // Subtitles and sound earlier or later, kept for the show (#6030, #6819, #6620).
             if SyncPanel.offered(session) {
                 Section {
@@ -374,6 +435,9 @@ struct PlayerPanel: View {
                 Toggle(isOn: $showsDanmaku) { Label(L10n.text("Show Danmaku"), menuIcon: "text.bubble") }
                     .settingsSwitch()
                     .accessibilityIdentifier("player.panel.showDanmaku")
+                SendDanmakuButton(model: session.viewerDanmaku) { perform(.sendDanmaku) }
+                // What is loaded, one tap from finding another (#8962).
+                DanmakuFindButton(session: session) { perform(.danmakuSettings) }
             }
             Section {
                 Picker(selection: $danmakuArea) {
@@ -383,7 +447,6 @@ struct PlayerPanel: View {
                 DanmakuStylePickers(model: session.catalogDanmaku)
             }
             Section {
-                Button { perform(.danmakuSettings) } label: { Label(L10n.text("Danmaku Settings…"), menuIcon: "slider.horizontal.3") }
                 // Reads the comments in a view of its own: a live room's chat doesn't redraw the page.
                 PlayerDanmakuListButton(session: session, frozenEmpty: nil) { perform(.danmakuList) }
             }
@@ -392,6 +455,20 @@ struct PlayerPanel: View {
 
     private var picturePage: some View {
         form {
+            // Change the existing gesture without leaving the player (#9101). Both control styles open this panel.
+            Section {
+                Picker(selection: Binding(get: { PictureSlide(levels: slidesLevels, episodes: slidesEpisodes, rightEpisodes: slidesRightEpisodes) },
+                                          set: { slidesLevels = $0.setsLevels; slidesEpisodes = $0.switchesEpisodes; slidesRightEpisodes = $0.switchesRightEpisodes })) {
+                    Text(L10n.text("Brightness and Volume")).tag(PictureSlide.levels)
+                    Text(L10n.text("Switch Episodes")).tag(PictureSlide.episodes)
+                    Text(L10n.text("Brightness Left, Episodes Right")).tag(PictureSlide.rightEpisodes)
+                    Text(L10n.text("Off")).tag(PictureSlide.off)
+                } label: {
+                    Label(L10n.text("Slide Up or Down"), menuIcon: "arrow.up.and.down")
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("player.panel.slide")
+            }
             // iPhone and iPad on OS 26: Sharper Picture, SDR to HDR and Smooth Motion.
             if VideoEnhancement.offered {
                 if VideoEnhancement.canUpscale { PlayerUpscalerMenu(inline: true) }
@@ -405,17 +482,32 @@ struct PlayerPanel: View {
                     }
                 }
             }
-            Picker(L10n.text("Picture Size"), selection: $videoFill) {
-                ForEach(VideoFill.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.inline)
-            .accessibilityIdentifier("player.videoFill")
-            Picker(L10n.text("Picture Aspect Ratio"), selection: $pictureAspect) {
-                ForEach(PictureAspect.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.inline)
-            .accessibilityIdentifier("player.pictureAspect")
+            sizePickers
         }
+    }
+
+    /// Picture Size and Picture Aspect Ratio, on the Picture page and on the page their tiles open.
+    @ViewBuilder private var sizePickers: some View {
+        Picker(L10n.text("Picture Size"), selection: $videoFill) {
+            ForEach(VideoFill.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.inline)
+        .accessibilityIdentifier("player.videoFill")
+        // Only Fill has more picture above and below than it shows (#5120).
+        if videoFill == .fill && !inline {
+            Picker(L10n.text("Picture Position"), selection: $pictureShift) {
+                ForEach(PictureShift.choices, id: \.self) { choice in
+                    Text(choice == 0 ? L10n.text("Centred") : L10n.text(choice < 0 ? "Up %lld%%" : "Down %lld%%", Int((abs(choice) * 100).rounded()))).tag(choice)
+                }
+            }
+            .pickerStyle(.inline)
+            .accessibilityIdentifier("player.pictureShift")
+        }
+        Picker(L10n.text("Picture Aspect Ratio"), selection: $pictureAspect) {
+            ForEach(PictureAspect.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.inline)
+        .accessibilityIdentifier("player.pictureAspect")
     }
 
     private var skipPage: some View {
@@ -449,6 +541,11 @@ struct PlayerPanel: View {
                     Toggle(isOn: $showsTags) { Label(L10n.text("Show Video Tags"), menuIcon: "tag") }.settingsSwitch()
                     Toggle(isOn: $alwaysShowsTags) { Label(L10n.text("Always Show Video Tags"), menuIcon: "pin") }
                         .settingsSwitch().disabled(!showsTags)
+                    Picker(selection: Binding(get: { PlaybackTags.Corner(rawValue: tagsCorner) ?? PlaybackTags.corner() },
+                                              set: { tagsCorner = $0.rawValue })) {
+                        ForEach(PlaybackTags.Corner.allCases, id: \.self) { Text($0.title).tag($0) }
+                    } label: { Label(L10n.text("Video Tags Corner"), menuIcon: "arrow.up.left.and.arrow.down.right") }
+                        .settingsSwitch().disabled(!showsTags || !alwaysShowsTags)
                 }
                 Section {
                     Toggle(isOn: $showsStatus) { Label(L10n.text("Show Time and Battery"), menuIcon: "battery.75percent") }.settingsSwitch()
@@ -459,8 +556,16 @@ struct PlayerPanel: View {
                         .settingsSwitch().disabled(!showsStatus)
                     Toggle(isOn: $alwaysShowsStatus) { Label(L10n.text("Always Show"), menuIcon: "pin") }
                         .settingsSwitch().disabled(!showsStatus)
+                    // On the hour alone, for viewers who don't want it kept there (#7925).
+                    Toggle(isOn: $hourlyShowsStatus) { Label(L10n.text("Show Time on the Hour"), menuIcon: "clock") }
+                        .settingsSwitch().disabled(!showsStatus)
                     Toggle(isOn: $transparentStatus) { Label(L10n.text("Transparent Background"), menuIcon: "circle.dashed") }
-                        .settingsSwitch().disabled(!showsStatus || !alwaysShowsStatus)
+                        .settingsSwitch().disabled(!showsStatus || (!alwaysShowsStatus && !hourlyShowsStatus))
+                    // One dimmed line with the network speed, when both stay on the picture (#7551).
+                    Toggle(isOn: $compactStatus) { Label(L10n.text("Compact Corner Readout"), menuIcon: "rectangle.fill") }
+                        .settingsSwitch().disabled(!showsStatus || !alwaysShowsStatus || !showsNetworkSpeed || !alwaysShowsNetworkSpeed)
+                    Toggle(isOn: $statusOnTopLeft) { Label(L10n.text("Show on Top Left"), menuIcon: "rectangle.tophalf.inset.filled") }
+                        .settingsSwitch().disabled(!showsStatus || (!alwaysShowsStatus && !hourlyShowsStatus))
                 }
             }
         }
@@ -582,19 +687,24 @@ struct PlayerPanelDock<Panel: View>: View {
 private struct PlayerPanelDocking: ViewModifier {
     let close: () -> Void
     @State private var drag: CGFloat = 0
+    @State private var strips = PlayerPanelStrips()
 
     func body(content: Content) -> some View {
         content
+            .environment(\.playerPanelStrips, strips)
             .containerRelativeFrame(.horizontal) { width, _ in min(380, width * 0.45) }
             .frame(maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .playerSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous), backed: true)
+            // Classic has no glass to blur the picture, and a label's plate let it and its subtitles show through a whole
+            // page of small text (#9667): the panel's is darker.
+            .playerSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous), backed: true, plate: 0.85)
             // Clear of the screen's top and bottom edges in landscape, where the safe area has no inset at the top.
             .padding(.vertical, 12).padding(.trailing, 10)
             .offset(x: drag)
-            .simultaneousGesture(DragGesture(minimumDistance: 20)
+            .simultaneousGesture(DragGesture(minimumDistance: 20, coordinateSpace: .global)
                 .onChanged { value in
-                    guard value.translation.width > 0, value.translation.width > abs(value.translation.height) else { return }
+                    guard value.translation.width > 0, value.translation.width > abs(value.translation.height),
+                          !strips.frames.values.contains(where: { $0.contains(value.startLocation) }) else { return }
                     drag = value.translation.width
                 }
                 .onEnded { value in

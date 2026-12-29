@@ -72,6 +72,21 @@ import Testing
     #expect(PictureSeek.secondsPerPoint(width: 900, duration: 2700, span: PictureSeek.span(for: 1200)) == 0.4)
 }
 
+@Test func aChosenSwipeSpanKeepsAccelerationAndClampsToTheVideo() {
+    #expect(PictureSeek.spanChoices == [60, 180, 300, 600])
+    #expect(PictureSeek.normalizedSpan(0) == 180)
+    #expect(PictureSeek.normalizedSpan(.nan) == 180)
+    #expect(PictureSeek.normalizedSpan(999) == 180)
+    #expect(PictureSeek.span(for: 300, base: 60) == 60)
+    #expect(PictureSeek.span(for: -1200, base: 300) == 600)
+    #expect(PictureSeek.span(for: .nan, base: 600) == 600)
+    #expect(PictureSeek.span(for: 1200, base: 999) == 360)
+    let span = PictureSeek.span(for: 0, base: 600)
+    #expect(PictureSeek.target(from: 600, moved: 450, width: 900, duration: 2700, span: span) == 900)
+    #expect(PictureSeek.target(from: 30, moved: -900, width: 900, duration: 120, span: span) == 0)
+    #expect(PictureSeek.secondsPerPoint(width: 600, duration: 120, span: span) == 0.2)
+}
+
 @Test func slidingUpOrDownSetsALevelAwayFromTheEdges() {
     #expect(PictureLevel.value(from: 0.5, moved: -300, height: 800) == 1)
     #expect(PictureLevel.value(from: 0.5, moved: 150, height: 800) == 0.25)
@@ -126,7 +141,8 @@ import Testing
     #expect(PictureDoubleTap.seek.effective(canToggleFullScreen: false, canSeek: true) == .seek)
     #expect(PictureDoubleTap.seek.effective(canToggleFullScreen: true, canSeek: false) == .off)
     #expect(PictureDoubleTap.fullScreen.effective(canToggleFullScreen: true, canSeek: false) == .fullScreen)
-    // Only Play/Pause pauses a live channel.
+    // On live TV the picture can turn, so Full Screen applies there too (#8692); only Play/Pause pauses.
+    #expect(PictureDoubleTap.fullScreen.effective(canToggleFullScreen: true, canSeek: false) == .fullScreen)
     #expect(PictureDoubleTap.playPause.effective(canToggleFullScreen: false, canSeek: false) == .playPause)
     let live = PictureDoubleTap.allCases.filter { $0.effective(canToggleFullScreen: false, canSeek: false) == .playPause }
     #expect(live == [.playPause])
@@ -227,8 +243,11 @@ import Testing
 
 @Test func theSlideSettingKeepsWhatWasChosenBefore() {
     #expect(PictureSlide(levels: true, episodes: false) == .levels)
+    #expect(PictureSlide(levels: true, episodes: false, rightEpisodes: true) == .rightEpisodes)
+    #expect(PictureSlide.rightEpisodes.setsLevels && PictureSlide.rightEpisodes.switchesRightEpisodes)
+    #expect(!PictureSlide.rightEpisodes.switchesEpisodes)
     #expect(PictureSlide(levels: false, episodes: false) == .off)
-    for slide in PictureSlide.allCases { #expect(PictureSlide(levels: slide.setsLevels, episodes: slide.switchesEpisodes) == slide) }
+    for slide in PictureSlide.allCases { #expect(PictureSlide(levels: slide.setsLevels, episodes: slide.switchesEpisodes, rightEpisodes: slide.switchesRightEpisodes) == slide) }
 }
 
 @Test func skipSettingsEntryOnlyShowsForEnabledEligibleNonLiveVideos() {
@@ -289,4 +308,38 @@ import Testing
     #expect(oldEntries.map(\.scope) == ["old", "new1", "new2", "new3"])
     #expect(oldEntries.map(\.aspect) == [.standard, .original, .original, .original])
     #expect(oldEntries.first?.fill == .fill)
+}
+
+@Test func pictureShiftSnapsToChoices() {
+    #expect(PictureShift.clamped(0) == 0)
+    #expect(PictureShift.clamped(-0.07) == -0.05)
+    #expect(PictureShift.clamped(0.4) == 0.1)
+    #expect(PictureShift.clamped(-0.4) == -0.1)
+}
+
+@Test func aMovedPictureShowsItsFootAndNeverAGap() throws {
+    let wide = CGSize(width: 1920, height: 1080), phone = CGSize(width: 874, height: 402)
+    let up = try #require(PictureShift.zoom(-0.05, picture: wide, in: phone))
+    #expect(up.scale == PictureZoom.fillScale(picture: wide, in: phone) && abs(up.offset.height + 20.1) < 0.01 && up.offset.width == 0)
+    // A picture hardly taller than the player moves only as far as its own edge.
+    let near = CGSize(width: 800, height: 402), edge = try #require(PictureShift.zoom(-0.1, picture: near, in: phone))
+    let shown = edge.rect(of: CGRect(origin: .zero, size: PictureZoom.fitted(near, in: phone)), in: phone)
+    #expect(abs(shown.maxY - phone.height) < 0.01)
+    // Centred, cropped at the sides instead, or of no known size: as Fill always was.
+    #expect(PictureShift.zoom(0, picture: wide, in: phone) == nil)
+    #expect(PictureShift.zoom(-0.1, picture: wide, in: CGSize(width: 402, height: 874)) == nil)
+    #expect(PictureShift.zoom(-0.1, picture: .zero, in: phone) == nil)
+}
+
+@Test func videoTagsCornerReadsTheOldBottomLeftSwitchUntilChosen() throws {
+    let suite = "playback-tags-tests." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(PlaybackTags.corner(defaults) == .bottomRight)
+    defaults.set(true, forKey: PlaybackTags.bottomLeftKey)
+    #expect(PlaybackTags.corner(defaults) == .bottomLeft)
+    defaults.set(PlaybackTags.Corner.topLeft.rawValue, forKey: PlaybackTags.cornerKey)
+    #expect(PlaybackTags.corner(defaults) == .topLeft)
+    defaults.set("nowhere", forKey: PlaybackTags.cornerKey)
+    #expect(PlaybackTags.corner(defaults) == .bottomLeft)
 }

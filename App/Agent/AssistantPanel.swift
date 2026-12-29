@@ -107,18 +107,43 @@ struct AssistantPanel: View {
             .frame(minWidth: 520, minHeight: 560)
             #endif
         }
+        .sheet(isPresented: $assistant.showsExport) {
+            NavigationStack { AssistantExportView(messages: assistant.messages) }
+                #if os(macOS)
+                .frame(minWidth: 520, minHeight: 560)
+                #endif
+        }
+        .sheet(isPresented: $assistant.showsServer) {
+            NavigationStack {
+                AssistantServerView()
+                    .routeDestinations()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { assistant.showsServer = false } }
+                    }
+            }
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 560)
+            #endif
+        }
         #endif
     }
 }
 
-/// Clear Conversation and Assistant Settings.
+/// Export Conversation, Clear Conversation, Connect Agents, and Assistant Settings.
 private struct AssistantMoreMenu<Icon: View>: View {
     @Environment(AssistantController.self) private var assistant
     @ViewBuilder let icon: () -> Icon
     var body: some View {
         Menu {
+            #if !os(tvOS)
+            Button { assistant.showsExport = true } label: { Label(L10n.text("Export Conversation"), menuIcon: "square.and.arrow.up") }
+                .disabled(!assistant.canExport)
+            #endif
             Button(role: .destructive) { assistant.clear() } label: { Label(L10n.text("Clear Conversation"), menuIcon: "trash") }
                 .disabled(assistant.messages.isEmpty)
+            #if !os(tvOS)
+            Button { assistant.showsServer = true } label: { Label(L10n.text("Connect Agents"), menuIcon: "point.3.connected.trianglepath.dotted") }
+            #endif
             Button { assistant.showsSettings = true } label: { Label(L10n.text("Assistant Settings"), menuIcon: "gearshape") }
         } label: {
             icon()
@@ -913,6 +938,9 @@ private struct AssistantSetupState: View {
                 .fixedSize(horizontal: false, vertical: true)
             Button { assistant.showsSettings = true } label: { Label(L10n.text("Assistant Settings"), systemImage: "gearshape") }
                 .controlButton(prominent: true)
+            // Needs no model: the other agent brings its own.
+            Button { assistant.showsServer = true } label: { Label(L10n.text("Connect Agents"), systemImage: "point.3.connected.trianglepath.dotted") }
+                .controlButton()
         }
         .padding(.horizontal, AssistantMetrics.gutter + 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

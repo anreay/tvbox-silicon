@@ -27,12 +27,23 @@ struct SearchCard: Identifiable, Sendable {
     /// "4K", "1080P HDR": what the best copy says of its picture.
     var quality: String? { VideoQualityHint.label(best.video.name + " " + best.video.remarks) }
 
+    /// Every recognized media server with a copy, not just the best-ranked source. Stable order and
+    /// one badge per kind even when several configured servers returned the work.
+    var mediaServers: [CloudFilesSource.MediaServerKind] {
+        let kinds = Set(posters.compactMap { CloudFilesSource.mediaServerKind(of: $0.site) })
+        return CloudFilesSource.MediaServerKind.allCases.filter { kinds.contains($0) }
+    }
+
     /// What goes under the card: the source for a single copy; for several, how many and the best picture.
     var caption: String { caption(withYear: showsYear) }
 
     /// A row already gives the year on a line of its own, so its caption never repeats it.
     func caption(withYear: Bool) -> String {
-        guard posters.count > 1 else { return SourceLabel(best.site.name).text }
+        // One copy: its source, and how long it runs when it says (#7409).
+        guard posters.count > 1 else {
+            return [SourceLabel(best.site.name).text, best.video.durationMinutes.map { L10n.text("%lld min", $0) }]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
         // Three short parts don't fit under a phone's poster: the year, when it's needed, wins over the picture.
         return (withYear ? [year, L10n.text("%lld sources", posters.count)] : [L10n.text("%lld sources", posters.count), quality]).compactMap { $0 }.joined(separator: " · ")
     }
@@ -55,6 +66,38 @@ struct SearchCard: Identifiable, Sendable {
             for index in indices { cards[index].showsYear = true }
         }
         return cards
+    }
+}
+
+/// Kept separate from the caption: narrow poster columns already use its single line for source
+/// count and quality (or year). Wrap badges rather than dropping either brand when both have a copy.
+struct SearchMediaServerBadges: View {
+    let kinds: [CloudFilesSource.MediaServerKind]
+
+    var body: some View {
+        if !kinds.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    ForEach(kinds, id: \.self) { kind in
+                        badge(kind).fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(kinds, id: \.self) { kind in
+                        badge(kind).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func badge(_ kind: CloudFilesSource.MediaServerKind) -> some View {
+        Text(verbatim: kind.label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.16), in: Capsule())
     }
 }
 
@@ -81,12 +124,12 @@ struct SearchWorkSourcesView: View {
                 LazyVStack(spacing: rowSpacing) {
                     ForEach(visiblePosters) { item in
                         RouteLink {
-                            CatalogDestination(video: item.video, client: CatalogClient(site: item.site, origin: config.origin, jarURL: config.spiderURL), offersSearchFollow: true)
+                            CatalogDestination(video: item.video, client: CatalogClient(site: item.site, origin: config.origin, jarURL: config.spiderURL))
                         } label: { row(item) }
                         .glassRow()
                         .contextMenu {
                             HideSourceButton(site: item.site, origin: config.origin)
-                            HideHistorySourceButton(site: item.site, origin: config.origin)
+                            SourceHistoryMenu(site: item.site, origin: config.origin)
                         }
                         .accessibilityIdentifier("search.work.source")
                     }
@@ -154,7 +197,7 @@ struct SearchWorkSourcesView: View {
     private func row(_ item: SearchPoster) -> some View {
         let video = item.video
         let quality = VideoQualityHint.label(video.name + " " + video.remarks)
-        let detail = [video.remarks, video.year ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        let detail = [video.remarks, video.year ?? "", video.durationMinutes.map { L10n.text("%lld min", $0) } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
         let badges = showsMediaBadges ? MediaTags(video.displayName + " " + video.remarks).badges : []
         return HStack(alignment: .center, spacing: 14) {
             Color.clear.frame(width: posterWidth / 2, height: posterWidth * 0.75)
@@ -164,6 +207,9 @@ struct SearchWorkSourcesView: View {
                 HStack(spacing: 6) {
                     Text(SourceLabel(item.site.name).text).font(.headline).lineLimit(1)
                     SourceHealthDot(status: store.health(of: item.site))
+                }
+                if let kind = CloudFilesSource.mediaServerKind(of: item.site) {
+                    SearchMediaServerBadges(kinds: [kind])
                 }
                 // Whose source it is: two subscriptions often bring sources of the same name (#7895).
                 if let owner = owners.shown(for: item.site) {

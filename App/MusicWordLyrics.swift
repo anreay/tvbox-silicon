@@ -41,8 +41,10 @@ enum MusicLyricAlignment: Hashable {
     /// The side a line is drawn on. A second singer's lines go to the trailing side only when the
     /// `musicAlignsDuetLyrics` default is set: there is no switch for it yet, and until that look is chosen every
     /// line stays on the side it was.
-    static func shown(for line: MusicLyricLine, primaryAgent: String?) -> MusicLyricAlignment {
-        UserDefaults.standard.bool(forKey: "musicAlignsDuetLyrics") ? MusicLyricAlignment(line: line, primaryAgent: primaryAgent) : .leading
+    @MainActor static func shown(for line: MusicLyricLine, primaryAgent: String?) -> MusicLyricAlignment {
+        // The listener's own alignment (#10038) wins over the style's side and the duet sides.
+        if let picked = MusicLyricsLook.shared.pickedAlignment { return picked }
+        return UserDefaults.standard.bool(forKey: "musicAlignsDuetLyrics") ? MusicLyricAlignment(line: line, primaryAgent: primaryAgent) : .leading
     }
 
     var horizontal: HorizontalAlignment { switch self { case .leading: .leading; case .trailing: .trailing; case .center: .center } }
@@ -56,6 +58,7 @@ enum MusicLyricAlignment: Hashable {
 /// Pronunciation lines (romaji, pinyin) under the lyrics. They are read and kept with the lyrics, and shown only when
 /// this default is set: there is no switch for them yet, and until one is chosen the lyrics look as they did.
 enum MusicLyricRomanization { static let key = "musicShowsRomanization" }
+enum MusicLyricTranslation { static let key = "musicShowsTranslation" }
 
 /// Shared by Now Playing and Apple TV. Background voices keep their own timing and row.
 struct MusicLyricRow: View {
@@ -118,6 +121,7 @@ struct MusicLyricSheetRow: View {
     let synced: Bool
     let music: MusicPlaybackSession
     var alignment: MusicLyricAlignment = .leading
+    var showsTranslation = true
 
     var body: some View {
         let scale: CGFloat = line.isBackground == true ? 0.72 : 1
@@ -138,7 +142,7 @@ struct MusicLyricSheetRow: View {
             if showsRomanization, let romanization = line.romanization, !romanization.isEmpty {
                 Text(romanization).font(look.font(size: auxiliarySize * scale, weight: .regular)).foregroundStyle(quiet)
             }
-            if let translation = line.translation, !translation.isEmpty {
+            if showsTranslation, let translation = line.translation, !translation.isEmpty {
                 Text(translation).font(look.font(size: auxiliarySize * scale, weight: .regular)).foregroundStyle(quiet)
             }
         }
@@ -151,6 +155,9 @@ struct MusicLyricSheetRow: View {
 /// Only voices that are currently singing install a display-frame timeline; inactive rows draw once.
 struct MusicLyricText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     /// The timeline stops while the app is off screen (`ScenePhase.hidesApp`).
     @Environment(\.scenePhase) private var scenePhase
     let line: MusicLyricLine
@@ -174,6 +181,10 @@ struct MusicLyricText: View {
     var floats = false
     /// With `floats`, a line already sung keeps its words up, as they were when it ended.
     var sung = false
+    /// A departing skin can stay mounted through its fade (#6356). Stop its clock as soon as it is no longer shown.
+    var requiredSkin: MusicPlayerSkin? = nil
+    /// Compact skins use at most two visual rows; draw the complete line's timing, then clip the visible rows.
+    var maximumRows: Int? = nil
     @State private var width: CGFloat = 0
     @State private var drawing: MusicLyricDrawing?
 
@@ -185,12 +196,21 @@ struct MusicLyricText: View {
         var face: String
     }
 
+    private var skinIsShowing: Bool {
+        guard let requiredSkin else { return true }
+        #if os(iOS)
+        // Now Playing uses Standard when sideways, except for Turntable.
+        if verticalSizeClass == .compact, requiredSkin != .turntable { return false }
+        #endif
+        return MusicSkinAccess.shared.showing == requiredSkin
+    }
+
     var body: some View {
         let look = MusicLyricsLook.shared
         if synced, let words = line.words, !words.isEmpty {
             Group {
                 if active {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !music.isPlaying || (followsPlayer && !music.presentsPlayer) || scenePhase.hidesApp)) { _ in
+                    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !music.isPlaying || (followsPlayer && !music.presentsPlayer) || scenePhase.hidesApp || !skinIsShowing)) { _ in
                         // Observe seeks even while the timeline is paused. Each frame still samples AVPlayer,
                         // rather than interpolating the session's quarter-second progress updates.
                         let _ = music.position
@@ -201,12 +221,13 @@ struct MusicLyricText: View {
                 }
             }
             .frame(height: drawing?.height ?? fontSize * 1.4)
+            .modifier(CompactLyricRows(height: maximumRows.flatMap { drawing?.height(throughRows: $0) }))
             .frame(maxWidth: .infinity, alignment: alignment.frame)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .task(id: LayoutKey(line: line, size: fontSize, width: width, alignment: alignment, face: look.faceKey)) {
                 guard width > 0 else { return }
                 drawing = MusicLyricDrawing(line: line, fontSize: fontSize, width: width, alignment: alignment,
-                                            font: look.face == .standard ? nil : look.face.boldFont(size: fontSize))
+                                            font: look.lineFont(size: fontSize))
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(line.text)
@@ -214,6 +235,7 @@ struct MusicLyricText: View {
             Text(line.text.isEmpty ? "♪" : line.text)
                 .font(look.font(size: fontSize, weight: .bold))
                 .foregroundStyle(active || !synced ? color : dim ?? color.opacity(0.32))
+                .multilineTextAlignment(alignment.text)
                 .frame(maxWidth: .infinity, alignment: alignment.frame)
         }
     }
@@ -229,6 +251,14 @@ struct MusicLyricText: View {
                              color: resolved.cgColor, dim: idle, sweep: sweep, reduceMotion: reduceMotion, floats: floats, sung: sung)
             }
         }
+    }
+}
+
+private struct CompactLyricRows: ViewModifier {
+    let height: CGFloat?
+    func body(content: Content) -> some View {
+        if let height { content.frame(height: height, alignment: .top).clipped() }
+        else { content }
     }
 }
 
@@ -371,6 +401,12 @@ struct MusicLyricDrawing {
         self.fragments = fragments
         wordWidths = widths
         height = max(fontSize * 1.4, ceil(top))
+    }
+
+    /// Clip only at row boundaries; don't reshape or shorten words, whose sweep can cross the cut.
+    func height(throughRows count: Int) -> CGFloat {
+        guard count > 0, rows.indices.contains(count) else { return height }
+        return rows[count].top
     }
 
     /// No retained animation state: the same playback time always produces the same highlight, even after seeking.

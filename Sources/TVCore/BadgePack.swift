@@ -182,10 +182,7 @@ public actor BadgePacks {
         if let task = fetching[address] { return await task.value }
         tried.insert(address)
         let task = Task.detached(priority: .utility) { () -> Bool in
-            var request = URLRequest(url: address, timeoutInterval: 20)
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            guard let (data, response) = try? await MetadataProxy.data(for: request),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+            guard let data = await BadgeDownload.data(address),
                   let pack = try? BadgePack(data: data), pack.count > 0 else { return false }
             let saved = BadgePacks.file(for: address)
             try? FileManager.default.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -233,5 +230,102 @@ public actor BadgePacks {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let name = address.absoluteString.unicodeScalars.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1.value)) &* 1_099_511_628_211 }
         return caches.appendingPathComponent("BadgePacks", isDirectory: true).appendingPathComponent(String(name, radix: 16) + ".json")
+    }
+}
+
+/// A pack or one of its pictures from the metadata relay, and from its own host once the relay fails, refuses or takes
+/// too long, as covers load (`MetadataProxy.first`). A relay that stalled held each picture back for its whole 20 s, and
+/// one that refused left it out for good: the row stayed on the plain tags however often it was refreshed (#10219).
+enum BadgeDownload {
+    private static let pace = MetadataProxy.Pace()
+
+    static func data(_ url: URL, session: URLSession = .shared) async -> Data? {
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let direct = request, relayed = MetadataProxy.route(request)
+        guard relayed.url != direct.url else { return try? await load(direct, session: session, relay: false) }
+        return try? await MetadataProxy.first(pace: pace) { try await load(relayed, session: session, relay: true) }
+            host: { try await load(direct, session: session, relay: false) }
+    }
+
+    private static func load(_ request: URLRequest, session: URLSession, relay: Bool) async throws -> Data {
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse {
+            guard (200..<300).contains(http.statusCode), !relay || http.value(forHTTPHeaderField: MetadataProxy.mark) != nil
+            else { throw URLError(.badServerResponse) }
+        }
+        return data
+    }
+}
+
+/// Badge pictures saved under Caches, by their exact address (#10032, #8079). The pack itself was already saved,
+/// but its pictures lived only in memory caches shared with artwork: every launch downloaded them again, and they
+/// arrived one by one over the seek bar, changing the row's width as each landed. A saved picture is read back
+/// first; Refresh Badge Pack forgets it (`forget`), so a changed picture is fetched again. The store is bounded:
+/// pictures over `largest` are shown but not saved, and only the `kept` most recently used stay.
+public enum BadgePictures {
+    static let kept = 256
+    static let largest = 2 * 1024 * 1024
+
+    private static var directory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BadgePacks", isDirectory: true)
+            .appendingPathComponent("pictures", isDirectory: true)
+    }
+
+    /// The picture at `url`: the saved copy when there is one, else fetched through the metadata relay (as the
+    /// pack is) and saved for the next launch. Nil when it doesn't load.
+    public static func data(for url: URL) async -> Data? { await data(for: url, in: directory) }
+
+    /// Drops the saved picture at `url`, so the next row that draws it fetches it again.
+    public static func forget(_ url: URL) { forget(url, in: directory) }
+
+    static func data(for url: URL, in directory: URL) async -> Data? {
+        if let saved = saved(for: url, in: directory) { return saved }
+        guard let data = await BadgeDownload.data(url), !data.isEmpty else { return nil }
+        save(data, for: url, in: directory)
+        return data
+    }
+
+    static func saved(for url: URL, in directory: URL) -> Data? {
+        let file = file(for: url, in: directory)
+        guard let data = try? Data(contentsOf: file), !data.isEmpty else { return nil }
+        guard data.count <= largest else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        // Used now, so pruning keeps the pictures still being shown.
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+        return data
+    }
+
+    @discardableResult static func save(_ data: Data, for url: URL, in directory: URL) -> Bool {
+        guard !data.isEmpty, data.count <= largest else { return false }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard (try? data.write(to: file(for: url, in: directory), options: .atomic)) != nil else { return false }
+        prune(directory)
+        return true
+    }
+
+    static func forget(_ url: URL, in directory: URL) {
+        try? FileManager.default.removeItem(at: file(for: url, in: directory))
+    }
+
+    static func file(for url: URL, in directory: URL) -> URL {
+        let name = url.absoluteString.unicodeScalars.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1.value)) &* 1_099_511_628_211 }
+        return directory.appendingPathComponent(String(name, radix: 16) + ".picture")
+    }
+
+    static func prune(_ directory: URL, keeping: Int = kept) {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) else { return }
+        let dated = files.compactMap { file -> (URL, Date)? in
+            guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  let date = values.contentModificationDate else { return nil }
+            return (file, date)
+        }
+        for (file, _) in dated.sorted(by: { $0.1 > $1.1 }).dropFirst(keeping) {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 }

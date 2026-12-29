@@ -240,12 +240,12 @@ public actor MangaRuntime {
         let flight = flightKey(key, key)
         if pythonHomeFlights.task(for: flight) != nil { return try await answer(key, flight, in: pythonHomeFlights) }
         let id = UUID()
-        let task = Task { try await self.pythonHomeAfresh(key, installed: installed, flight: flight, id: id) }
+        let task = Task { try await self.pythonHomeAfresh(key, installed: installed, flight: flight, id: id, forExplore: forExplore) }
         pythonHomeFlights.register(id, task, for: flight)
         return try await answer(key, flight, in: pythonHomeFlights)
     }
 
-    private func pythonHomeAfresh(_ key: String, installed: MangaInstalledSource, flight: MangaFlightKey, id: UUID) async throws -> ComicPythonSource.Home {
+    private func pythonHomeAfresh(_ key: String, installed: MangaInstalledSource, flight: MangaFlightKey, id: UUID, forExplore: Bool) async throws -> ComicPythonSource.Home {
         do {
             let value = try await pythonRequest(key, params: [:])
             let home = ComicPythonSource.home(value, key: key, name: installed.name)
@@ -261,10 +261,16 @@ public actor MangaRuntime {
         } catch {
             // A refresh that fails keeps the home already known, rather than taking the
             // source's categories away with it; the next refresh is a TTL later, not per screen.
-            if let kept = pythonHomes[key], kept.revision == revision(of: key), !kept.metadataOnly {
+            // A metadata-only home (its comics carried a session proxy port, so only the
+            // categories and filters were kept) counts here too: info and category calls are
+            // answered from it exactly as from a fresh one. Explore asked for the comics
+            // themselves, which were never kept, so it still gets the failure rather than an
+            // empty grid — but the kept home is renewed either way, so the next info call
+            // serves the known categories instead of asking the failing spider again.
+            if let kept = pythonHomes[key], kept.revision == revision(of: key) {
                 guard mayPublish(key, flight), pythonHomeFlights.isCurrent(flight, id) else { throw CancellationError() }
-                pythonHomes[key] = (Date(), kept.revision, false, kept.home)
-                return kept.home
+                pythonHomes[key] = (Date(), kept.revision, kept.metadataOnly, kept.home)
+                if !kept.metadataOnly || !forExplore { return kept.home }
             }
             throw error
         }
@@ -284,6 +290,16 @@ public actor MangaRuntime {
         let code = try await sources.fetchedCode(key)
         let envelope = try await ComicPythonHost.shared.request(key: key, script: code, origin: installed.origin, params: params)
         return try ComicPythonHost.result(envelope)
+    }
+
+    /// Forgets only a source's kept explore answers, for a pull to refresh on the Manga page:
+    /// the shelves and first grid are asked again, while its session, sign-in, chapter lists and
+    /// details stay as they were. A Python spider's kept home is its explore page, so it goes
+    /// too; the grid cache is invalidated with it, which is what makes the page reload.
+    public func forgetExplore(_ key: String) async {
+        exploreKept = exploreKept.filter { !$0.key.hasPrefix(key + "|") }
+        pythonHomes[key] = nil
+        if self === Self.shared { await MangaGridKept.shared.invalidate(key) }
     }
 
     /// Drops a running source, e.g. after it was updated or removed.
@@ -784,6 +800,35 @@ extension MangaRuntime {
         await forgetKept(key)
     }
 
+    /// Signed in on the source's own website (#10508): the cookies the page set for its
+    /// site go in the jar its requests read. A source declaring `loginWithCookies` fields
+    /// is asked to validate them first, as pasted cookies are; a refusal keeps nothing
+    /// and marks nothing, so the reader is not shown signed in on cookies it rejected.
+    /// A Cloudflare ticket passed on the page only works with the page's `userAgent`, so it goes to the relay with it
+    /// rather than in the jar, where the source's own User-Agent would spoil it. Venera's `onLoginSuccess` then runs.
+    public func signInOnWebsite(_ key: String, cookies all: [HTTPCookie], cookieFields: [String], userAgent: String? = nil) async throws {
+        guard !isTachiyomi(key), !isKomga(key), !isFile(key) else { throw TVError.unsupported(L10n.text("This comic source does not offer that.")) }
+        let tickets = all.filter { $0.name == "cf_clearance" }, cookies = all.filter { $0.name != "cf_clearance" }
+        guard !cookies.isEmpty else { throw TVError.unsupported(L10n.text("Not signed in yet.")) }
+        if let userAgent {
+            for ticket in tickets {
+                let domain = ticket.domain.hasPrefix(".") ? String(ticket.domain.dropFirst()) : ticket.domain
+                await CloudflareRelay.shared.remember(CloudflareClearance(domain: domain, cookies: [ticket.name: ticket.value], userAgent: userAgent,
+                                                                          expires: ticket.expiresDate ?? Date().addingTimeInterval(1800)))
+            }
+        }
+        if !cookieFields.isEmpty {
+            let values = cookieFields.map { field in cookies.first { $0.name == field }?.value ?? "" }
+            let valid = try await call(key, "account.loginWithCookies.validate", [values]) as? Bool ?? false
+            guard valid else { throw TVError.unsupported(L10n.text("The source did not accept these cookies.")) }
+        }
+        MangaCookieJar.shared.add(cookies)
+        // Optional in Venera: a source with nothing to do after signing in has none, and the cookies are enough.
+        _ = try? await call(key, "account.loginWithWebview.onLoginSuccess", [])
+        sourceData.set(key, "account", "ok")
+        await forgetKept(key)
+    }
+
     public func signOut(_ key: String) async {
         guard !isTachiyomi(key), !isKomga(key), !isFile(key) else { return }
         _ = try? await call(key, "account.logout", [])
@@ -860,6 +905,8 @@ extension MangaRuntime {
         var onResponse: Bool
         var modifyImage: Bool
         var onLoadFailed: Bool
+        /// A page whose Mihon extension handles the loaded picture itself (`TachiyomiPage`), by its address.
+        var extensionPage: String?
     }
 
     /// The source's runtime stays open until `release(_:config:)`: the config lives there, and the page's onResponse,
@@ -892,7 +939,8 @@ extension MangaRuntime {
             var request = MangaHTTP.Request(url: target)
             let value = try await TachiyomiHost.request(key: key, params: ["op": "headers", "url": url])
             request.headers = TachiyomiSource.headers(value)
-            return ImageConfig(id: 0, request: request, onResponse: false, modifyImage: false, onLoadFailed: false)
+            return ImageConfig(id: 0, request: request, onResponse: false, modifyImage: false, onLoadFailed: false,
+                               extensionPage: value["handlesImages"] as? Bool == true ? url : nil)
         }
         shelf.hold(key)
         var kept = false

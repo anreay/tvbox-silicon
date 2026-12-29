@@ -70,6 +70,10 @@ On iPhone, iPad and Mac GPUs the voice runs on [MLX Swift](https://github.com/ml
 
 The voice, [Kokoro-82M v1.1-zh](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh) by hexgrad (Apache-2.0), is not part of the app; it downloads when a reader asks for it.
 
+## Music enhancement
+
+[Apollo](https://github.com/JusperLee/Apollo) by Kai Li and Yi Luo, CC BY-SA 4.0, converted to Core ML (`Scripts/music-enhance/convert.py`) and downloaded only when Enhance Low-Bitrate Songs is switched on. The converted model stays under CC BY-SA 4.0. Its training data (MUSDB18-HQ, MoisesDB) is offered for non-commercial use; see [music-enhance.md](music-enhance.md).
+
 ## Reference implementation
 
 The scripts of the recommended sources are not part of this app: the sources service serves them and the app
@@ -108,6 +112,10 @@ The spider libraries are pinned in `Runtime/PythonHost/requirements.txt`. Each o
 ## Mac detail aurora (ColorfulX)
 
 [ColorfulX](https://github.com/Lakr233/ColorfulX) 6.2.1 (MIT) draws the aurora backdrop on the Mac detail page (`App/DetailAurora.swift`). It brings in three packages by the same author, all MIT: ColorVector 2.0.0, DisplayLink 3.0.1 and SpringInterpolation 3.0.1. The app includes its license text in `App/Resources/ThirdPartyNotices.txt`.
+
+## Yearly recap 3D scenes (ThreeRT)
+
+[ThreeRT](https://github.com/meshy-dev/ThreeRT) (MIT, Meshy LLC) draws the yearly recap's 3D scenes in the iPhone and iPad app where a build includes it ([threert.md](threert.md)). It contains three.js (MIT), wgpu (MIT or Apache-2.0) and the other libraries whose licenses ship in `ThreeRT.framework/licenses`.
 
 ## Rating logos
 

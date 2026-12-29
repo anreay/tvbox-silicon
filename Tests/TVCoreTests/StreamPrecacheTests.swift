@@ -22,6 +22,45 @@ import Testing
         #expect(await precache.served(second) == nil)
     }
 
+    @Test func prefixProgressUsesTheCopyLengthAndHidesUnknownOrFailedCopies() {
+        typealias Progress = StreamPrecache.Progress
+        let first = Progress.snapshot(written: 20, planned: 100, finished: false, failed: false)
+        #expect(first == Progress(downloadedBytes: 20, totalBytes: 100))
+        let second = Progress.snapshot(written: 55, planned: 50, finished: true, failed: false)
+        #expect(second == Progress(downloadedBytes: 50, totalBytes: 50))
+        #expect(Progress.combining([first, second]) == Progress(downloadedBytes: 70, totalBytes: 150))
+        #expect(Progress.combining([second]) == nil)
+        #expect(Progress.combining([first, nil]) == nil)
+        #expect(Progress.snapshot(written: 20, planned: -1, finished: false, failed: false) == nil)
+        #expect(Progress.snapshot(written: 20, planned: 100, finished: true, failed: false) == nil)
+        #expect(Progress.snapshot(written: 20, planned: 100, finished: false, failed: true) == nil)
+    }
+
+    @Test func onlyTheCurrentUnservedWarmCanExposeProgress() {
+        let owner = UUID(), other = UUID()
+        #expect(StreamPrecache.ownsProgress(owner, recorded: owner, age: 1, handedOut: false))
+        #expect(!StreamPrecache.ownsProgress(other, recorded: owner, age: 1, handedOut: false))
+        #expect(!StreamPrecache.ownsProgress(owner, recorded: nil, age: 1, handedOut: false))
+        #expect(!StreamPrecache.ownsProgress(owner, recorded: owner, age: StreamPrecache.lifetime, handedOut: false))
+        #expect(!StreamPrecache.ownsProgress(owner, recorded: owner, age: 1, handedOut: true))
+    }
+
+    @Test func progressDoesNotExposeAnUnrelatedOrHandedOutCopy() async throws {
+        let source = try await PrecacheOrigin.start(routes: ["/episode.mp4": .bytes(2 << 20)])
+        defer { source.stop() }
+        let precache = StreamPrecache()
+        let url = source.url.appending(path: "episode.mp4")
+        let owner = UUID(), other = UUID()
+        #expect(await precache.progress(for: owner) == nil)
+        await precache.warm(url, headers: [:], megabytes: 1, progressOwner: owner)
+        #expect(await precache.progress(for: other) == nil)
+        // Reusing the same cached URL must not transfer ownership to a different profile.
+        await precache.warm(url, headers: [:], megabytes: 1, progressOwner: other)
+        #expect(await precache.progress(for: other) == nil)
+        #expect(await precache.served(url) != nil)
+        #expect(await precache.progress(for: owner) == nil)
+    }
+
     @Test func aPlaylistLinkIsRecognized() {
         #expect(StreamPrecache.isPlaylist(URL(string: "https://drive.example/video/index.m3u8")!))
         #expect(StreamPrecache.isPlaylist(URL(string: "https://drive.example/video/playlist.m3u")!))
@@ -92,6 +131,26 @@ import Testing
             }
         }
         #expect(most < 64 << 20, "\(most >> 20) MB ahead of \(read >> 20) MB read")
+    }
+
+    /// A plugin's proxy that sends 1 MB of any range: AVPlayer refuses the short answer (-12939), and the rescue handed
+    /// it the same short answer again.
+    @Test func aRescuedFileOfAServerThatCapsRangesIsSentInFull() async throws {
+        let file = Data("\0\0\0\u{18}ftypmp42\0\0\0\0mp42isom".utf8) + Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) })
+        let origin = try await PrecacheOrigin.start(routes: ["/file.mp4": .data(file, "video/mp4")], rangeCap: 300_000)
+        defer { origin.stop() }
+        let rescued = try await PlaybackRescue.open(origin.url.appending(path: "file.mp4"), headers: [:], trouble: .ignoredRange)
+        defer { PlaybackRescue.stop(rescued.url) }
+        #expect(rescued.rung == "rescue-file")
+        for (range, bytes) in [("bytes=0-", 0..<file.count), ("bytes=0-1", 0..<2), ("bytes=250000-899999", 250_000..<900_000)] {
+            var request = URLRequest(url: rescued.url)
+            request.setValue(range, forHTTPHeaderField: "Range")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let answer = try #require(response as? HTTPURLResponse)
+            #expect(answer.statusCode == 206)
+            #expect(answer.value(forHTTPHeaderField: "Content-Range") == "bytes \(bytes.lowerBound)-\(bytes.upperBound - 1)/\(file.count)")
+            #expect(data == file.subdata(in: bytes))
+        }
     }
 
     @Test func aPlaylistsFirstSegmentsAreCopiedWhole() async throws {
@@ -388,6 +447,30 @@ import Testing
         #expect(await precache.served(link) != nil)
     }
 
+
+    @Test func aCeilingOfTheViewersOwnCapsOnePrefix() {
+        // No ceiling: as before, minutes at the playing episode's rate, bounded by the platform.
+        #expect(StreamPrecache.megabytes(minutes: 5, bytesPerSecond: nil) == 250)
+        #expect(StreamPrecache.megabytes(minutes: 5, bytesPerSecond: Double(4 << 20)) > 300
+                || StreamPrecache.megabytes(minutes: 5, bytesPerSecond: Double(4 << 20)) == 300)
+        // A ceiling under what the minutes ask for is the size fetched, however fast the episode reads.
+        #expect(StreamPrecache.megabytes(minutes: 5, bytesPerSecond: nil, capMegabytes: 100) == 100)
+        #expect(StreamPrecache.megabytes(minutes: 5, bytesPerSecond: Double(4 << 20), capMegabytes: 50) == 50)
+        // A ceiling over the minutes changes nothing, and the probing floor still stands.
+        #expect(StreamPrecache.megabytes(minutes: 1, bytesPerSecond: nil, capMegabytes: 300) == 50)
+        #expect(StreamPrecache.megabytes(minutes: 1, bytesPerSecond: 1, capMegabytes: 100) == 20)
+        // The early few seconds obey it too.
+        #expect(StreamPrecache.megabytes(seconds: 5, bytesPerSecond: Double(40 << 20), capMegabytes: 100) == 100)
+        // Only the offered choices are read back; anything else is no ceiling, as before.
+        let defaults = UserDefaults(suiteName: "precache-cap-test")!
+        defaults.removePersistentDomain(forName: "precache-cap-test")
+        #expect(StreamPrecache.capMegabytes(defaults) == 0)
+        defaults.set(200, forKey: StreamPrecache.capKey)
+        #expect(StreamPrecache.capMegabytes(defaults) == 200)
+        defaults.set(123, forKey: StreamPrecache.capKey)
+        #expect(StreamPrecache.capMegabytes(defaults) == 0)
+    }
+
     private static func status(of local: URL) async throws -> Int? {
         var request = URLRequest(url: local)
         request.setValue("bytes=0-99", forHTTPHeaderField: "Range")
@@ -424,7 +507,10 @@ private final class PrecacheOrigin: @unchecked Sendable {
     /// Connections the source has taken: one per request, each closed after its answer.
     var requests: Int { lock.withLock { connections.count } }
 
-    static func start(routes: [String: Route]) async throws -> PrecacheOrigin {
+    /// At most this many bytes per range, however many are asked for.
+    private var rangeCap: Int64?
+
+    static func start(routes: [String: Route], rangeCap: Int64? = nil) async throws -> PrecacheOrigin {
         let listener = try NWListener(using: .tcp, on: .any)
         let built = routes.mapValues { route -> (body: Data, type: String) in
             switch route {
@@ -434,6 +520,7 @@ private final class PrecacheOrigin: @unchecked Sendable {
             }
         }
         let server = PrecacheOrigin(listener, routes: built)
+        server.rangeCap = rangeCap
         listener.newConnectionHandler = { connection in
             server.lock.withLock { server.connections.append(connection) }
             connection.start(queue: .global())
@@ -470,7 +557,8 @@ private final class PrecacheOrigin: @unchecked Sendable {
         if route.type.hasPrefix("video/"), let range, range.hasPrefix("bytes=") {
             let spec = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
             if spec.count == 2, let low = Int64(spec[0].trimmingCharacters(in: .whitespaces)), low >= 0 {
-                let end = min(Int64(spec[1].trimmingCharacters(in: .whitespaces)) ?? Int64(route.body.count) - 1, Int64(route.body.count) - 1)
+                let end = min(Int64(spec[1].trimmingCharacters(in: .whitespaces)) ?? Int64(route.body.count) - 1, Int64(route.body.count) - 1,
+                              rangeCap.map { low + $0 - 1 } ?? .max)
                 if low <= end {
                     head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(route.type)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(low)-\(end)/\(route.body.count)\r\nContent-Length: \(end - low + 1)\r\nConnection: close\r\n\r\n"
                     body = route.body[Int(low)...Int(end)]

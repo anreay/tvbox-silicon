@@ -129,15 +129,23 @@ typealias MusicTrack = TVCore.MusicTrack
             tail?.volume = Float(volume); incoming?.player.volume = Float(volume)
         }
     }
-    /// How fast listening chapters play; songs always play at 1× (#2540). Remembered across launches.
+    /// How fast the listening book playing goes; songs always play at 1× (#2540). Each book keeps its
+    /// own speed (#10682), loaded as its chapters start (`loadCurrent`); a book with none of its own
+    /// starts at the speed chosen last. Remembered across launches.
     private(set) var audiobookSpeed = MusicListeningSpeed.load()
+    /// The book `audiobookSpeed` belongs to, by its playback-history identity; nil for a song or radio.
+    private var speedBook: String? {
+        guard let source = track?.source, !source.isRadio else { return nil }
+        return source.context.id
+    }
     /// Whether the track playing is a novel audiobook's chapter (a Legado book source's).
     var isAudiobook: Bool { track?.source.map { NovelListening.isAudiobook($0.context) } ?? false }
     /// Whether the track playing offers a speed: everything a source sent here — an audiobook's chapter,
     /// a radio or podcast episode, a TVBox listening source's — and never a song, whose source is nil.
     /// #2540's speed covered only novel audiobooks, so a TVBox audiobook source, the report's own path,
     /// never showed the menu and always played at 1× (#4986, #4873).
-    var offersSpeed: Bool { track?.source != nil }
+    /// Nor a live radio station (#9083): there is nothing ahead to play faster.
+    var offersSpeed: Bool { track?.source.map { !$0.isRadio } ?? false }
     /// Whether the track playing is a podcast episode (#7406): the transport skips back 15 and ahead 30 seconds instead of
     /// going to the previous or next track.
     var isPodcast: Bool { track?.source?.podcastKey != nil }
@@ -170,7 +178,8 @@ typealias MusicTrack = TVCore.MusicTrack
         let rate = MusicListeningSpeed.normalized(speed)
         guard audiobookSpeed != rate else { return }
         audiobookSpeed = rate
-        MusicListeningSpeed.save(rate)
+        // The book's own speed, and the last chosen one a book without its own starts from (#10682).
+        if let speedBook { MusicListeningSpeed.save(rate, book: speedBook) } else { MusicListeningSpeed.save(rate) }
         player.defaultRate = Float(rate)
         if player.rate != 0 { player.rate = Float(rate) }
     }
@@ -206,6 +215,9 @@ typealias MusicTrack = TVCore.MusicTrack
     @ObservationIgnored private var landingStream: (url: URL, headers: [String: String])?
     @ObservationIgnored private var landingTask: Task<Void, Never>?
     private let grace = BackgroundGrace(name: "Next song")
+    /// Background time while Similar Songs finds its next songs (#9162). The queue can end before a batch comes, and
+    /// nothing plays then, so the app would be suspended with the asks still out and the radio would stop for good.
+    private let radioGrace = BackgroundGrace(name: "Similar songs")
     private var generation = UUID()
     private var task: Task<Void, Never>?
     private var startWatch: Task<Void, Never>?
@@ -248,6 +260,10 @@ typealias MusicTrack = TVCore.MusicTrack
     static let precacheMegabytes = 8
     /// AVPlayer gets this long from a stream being set to sound playing before the stream counts as failed.
     static let startWindow: Duration = .seconds(10)
+    /// How long Similar Songs waits before asking again after a batch came back empty with nothing playing (#9162):
+    /// long enough for an ask cut off by the app being suspended to be worth making again, short enough that the queue
+    /// starts within a song's pause once the answer comes.
+    static let radioRetryDelay: Double = 5
 
     // MARK: TVBox episodes (#289)
 
@@ -271,6 +287,11 @@ typealias MusicTrack = TVCore.MusicTrack
     private(set) var sourceStream: Channel?
     /// The first episode's stream, which the page that started the queue already resolved.
     private var givenStream: (track: String, channel: Channel)?
+    /// The next chapter's stream, resolved and warmed while this one plays (#10263), and when it was found:
+    /// a source's signed addresses expire, so it is used only while fresh.
+    @ObservationIgnored private var preparedSource: (track: String, channel: Channel, at: Date)?
+    @ObservationIgnored private var sourcePreparationFailed: (track: String, at: Date)?
+    @ObservationIgnored private var sourcePreparation: Task<Void, Never>?
     private var pictureObservation: NSKeyValueObservation?
     /// The Sleep Timer stopped playback at the end of a song: the next one is cued, and loads when Play is pressed.
     private var cued = false
@@ -299,6 +320,7 @@ typealias MusicTrack = TVCore.MusicTrack
     private var editingSkip = false
     private var resumeAfterEditing = false
     private let sleepFade = PlaybackSleepFade()
+    private var downloadRemovedObserver: NSObjectProtocol?
     private var sleepFadeRevision: UUID?
     private var sleepChangedObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
@@ -315,6 +337,17 @@ typealias MusicTrack = TVCore.MusicTrack
             MainActor.assumeIsolated { self?.discardStaleQuality() }
         }
         configurePlayer()
+        // A cached song removed while it plays from its saved file stops (#9913): the file is gone, and
+        // AVPlayer would otherwise play on from it. A song streaming from a channel is untouched.
+        downloadRemovedObserver = NotificationCenter.default.addObserver(
+            forName: MusicDownloadLibrary.removedNotification, object: nil, queue: .main) { [weak self] note in
+            let ids = note.userInfo?[MusicDownloadLibrary.removedIDsKey] as? [String] ?? []
+            MainActor.assumeIsolated { self?.cachedSongsRemoved(ids) }
+        }
+        sound.mixingChanged = { [weak self] in
+            // Only the music's own session: a video, or nothing, playing keeps the one it has.
+            if let self, self.isPlaying { self.activateAudioSession() }
+        }
         #if DEBUG
         SleepTimer.shared.qaStart()
         #endif
@@ -617,6 +650,11 @@ typealias MusicTrack = TVCore.MusicTrack
     /// Continues where listening stopped, even after the app was closed.
     func resume() {
         guard let point = library.resumePoint else { return }
+        resume(point)
+    }
+
+    /// Continues at a given point: the Music page's two cards each resume their own kind (#10353).
+    func resume(_ point: MusicResumePoint) {
         play(point.queue, at: point.position, keepingOrder: true)
         // `play` clears the shuffle flag, so put back what the point saved (#1728):
         // without this the queue stays shuffled but the App and CarPlay show it off.
@@ -747,6 +785,7 @@ typealias MusicTrack = TVCore.MusicTrack
 
     private func endRadio() {
         radioTask?.cancel(); radioTask = nil
+        radioGrace.release()
         radio = nil
     }
 
@@ -757,10 +796,16 @@ typealias MusicTrack = TVCore.MusicTrack
         let since = Date().addingTimeInterval(-MusicRadio.recentWindow)
         let avoiding = queue.tracks + library.history.filter { $0.playedAt > since }.compactMap(\.track)
         let radio = MusicRadio(similar: CloudMusicSimilar(), catalogs: MusicRadio.defaultCatalogs())
+        // The asks go out while the last songs play, and nothing plays once they end (#9162): hold background time so
+        // the batch still lands, as finding the next song does (`Phase`).
+        radioGrace.hold()
         radioTask = Task { [weak self] in
             let found = await radio.more(seeds: seeds, avoiding: avoiding)
-            guard !Task.isCancelled, let self, self.radio?.id == run.id else { return }
+            // Only this run's hold: a cancelled run's task must not release the hold a radio started since took
+            // (`endRadio` released its own).
+            guard let self, !Task.isCancelled, self.radio?.id == run.id else { return }
             self.radioTask = nil
+            self.radioGrace.release()
             self.radioFound(found)
         }
     }
@@ -769,6 +814,22 @@ typealias MusicTrack = TVCore.MusicTrack
         guard var run = radio, var queue else { return }
         Diagnostics.shared.record(.info, "music", "similar songs: \(found.count) more")
         guard !found.isEmpty else {
+            // An empty batch while the queue waits may be the app suspended mid-ask, not a catalog with nothing left
+            // (#9162): ask again after a pause, and end the radio as before once the asks run out.
+            if run.waiting, run.wait.next() {
+                Diagnostics.shared.record(.info, "music", "similar songs: no answer yet, asking again \(run.wait.asked)")
+                radio = run
+                flash(L10n.text("Finding similar songs…"))
+                radioGrace.hold()
+                radioTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(Self.radioRetryDelay))
+                    guard let self, !Task.isCancelled, self.radio?.id == run.id else { return }
+                    self.radioTask = nil
+                    self.radioGrace.release()
+                    self.refillRadioIfDue()
+                }
+                return
+            }
             // Nothing new like these songs: the queue plays out and ends as any other.
             endRadio()
             flash(L10n.text("No more similar songs were found."))
@@ -776,6 +837,7 @@ typealias MusicTrack = TVCore.MusicTrack
         }
         let resumes = run.waiting
         run.waiting = false
+        run.wait = MusicRadioWait()
         radio = run
         queue.append(found)
         self.queue = queue
@@ -807,9 +869,11 @@ typealias MusicTrack = TVCore.MusicTrack
     }
 
     /// Back to the start of the song once a few seconds played, otherwise to the song before; a book's chapter goes to
-    /// the chapter before (`MusicQueue.restartsOnPrevious`).
+    /// the chapter before (`MusicQueue.restartsOnPrevious`). With Previous Always Goes to Previous Song on
+    /// (#4895), it goes to the song before however far in this one is; on the first song it still restarts.
     func previous() {
-        if queue?.restartsOnPrevious(at: currentSeconds, repeat: queueRepeat) != false { seek(to: 0); return }
+        let always = UserDefaults.standard.bool(forKey: MusicQueue.previousAlwaysTrackKey)
+        if queue?.restartsOnPrevious(at: currentSeconds, repeat: queueRepeat, alwaysPrevious: always) != false { seek(to: 0); return }
         guard var queue, let back = queue.previousIndex(repeat: queueRepeat), queue.jump(to: back) != nil else { return }
         self.queue = queue
         consecutiveFailures = 0
@@ -873,6 +937,8 @@ typealias MusicTrack = TVCore.MusicTrack
                 guard self.generation == run else { return }
                 chosen.untried = self.alternatives.filter { $0 != candidate }
                 self.record(chosen.attempts)
+                MusicDownloadLibrary.shared.remember(candidate, for: track)
+                MusicSongCache.shared.replace(track, with: candidate)
                 self.start(chosen, at: previous.flatMap { MusicRecovery.canResume(from: $0, to: chosen.probe) ? at : nil }, run: run)
             } catch {
                 guard self.generation == run else { return }
@@ -942,6 +1008,27 @@ typealias MusicTrack = TVCore.MusicTrack
         #endif
     }
 
+    #if os(iOS)
+    /// Pages with buttons of their own where the tab bar was (Edit Tab Bar, #9952), and a video's own pages
+    /// (#10490), are open: the system floats the mini player there, over them, so it gives way until the last
+    /// of them closes. Counted, since one such page can push another and the first to leave is not the last
+    /// to close. The music plays on; only the strip goes.
+    private var stripHiders = 0
+    var stripGivesWay: Bool { stripHiders > 0 }
+    func hideStrip() { stripHiders += 1 }
+    func showStrip() { stripHiders = max(0, stripHiders - 1) }
+    #endif
+
+    /// Cached songs were removed (#9913): one prepared ahead is dropped, and the song playing stops when it
+    /// is playing from the saved file that was just deleted.
+    private func cachedSongsRemoved(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        dropPrepared()
+        guard let track, ids.contains(track.id), let url = selection?.stream.url, url.isFileURL,
+              url.path.hasPrefix(MusicDownloadLibrary.shared.root.path) else { return }
+        stop()
+    }
+
     /// Stops and hides the player. Where listening was stays saved, to continue from the Music page.
     func stop() {
         playingCloudStream(nil, fading: false)
@@ -964,9 +1051,15 @@ typealias MusicTrack = TVCore.MusicTrack
     /// Prepare one successor after sound settles, including for an early manual Next and an unknown song length.
     /// Failed speculation retries within a small budget; it never marks a song failed or skips it.
     private func prepareNextIfDue() {
-        guard phase == .playing, selection != nil, activeRepeat != .one, !SleepTimer.shared.endsWithItem,
-              MusicPreparedSelection.isDue(position: position, duration: duration), let next = upcoming,
-              next.source == nil, MusicDownloadLibrary.shared.localSelection(for: next) == nil,
+        guard phase == .playing, activeRepeat != .one, !SleepTimer.shared.endsWithItem,
+              MusicPreparedSelection.isDue(position: position, duration: duration), let next = upcoming else { return }
+        // A listening queue's next chapter (#10263): its stream is resolved through its source and its
+        // beginning fetched, as the next song's is, so the chapter starts without the source's wait.
+        if let source = next.source {
+            prepareSourceNext(next, source: source)
+            return
+        }
+        guard selection != nil, MusicDownloadLibrary.shared.localSelection(for: next) == nil,
               !MusicSongCache.shared.has(next, preference: onlinePreference) else { return }
         guard next.isOwn || !needsInitialPath else { return }
         discardStaleQuality()
@@ -998,6 +1091,29 @@ typealias MusicTrack = TVCore.MusicTrack
         }
     }
 
+    /// Resolves the next chapter's stream early and fetches its beginning (`precache`). Fails quietly:
+    /// the chapter then resolves through its source when it starts, as before. Live radio has no next
+    /// chapter to prepare, and a podcast episode's own place is kept by its library either way.
+    private func prepareSourceNext(_ next: MusicTrack, source: MusicSourceEpisode) {
+        guard sourceStream != nil, !source.isRadio, preparedSource?.track != next.id, sourcePreparation == nil,
+              sourcePreparationFailed?.track != next.id || Date().timeIntervalSince(sourcePreparationFailed!.at) > 60,
+              let resolve = resolveSource else { return }
+        sourcePreparation = Task { [weak self] in
+            defer { self?.sourcePreparation = nil }
+            guard let channel = try? await resolve(source), !Task.isCancelled,
+                  ["http", "https"].contains(channel.url.scheme?.lowercased() ?? "") else {
+                // A source that would not resolve is not asked again on every tick.
+                if !Task.isCancelled { self?.sourcePreparationFailed = (next.id, Date()) }
+                return
+            }
+            guard let self, self.upcoming?.id == next.id else { return }
+            self.preparedSource = (next.id, channel, Date())
+            let ext = channel.url.pathExtension
+            await self.precache.warm(channel.url, headers: channel.headers, megabytes: Self.precacheMegabytes,
+                                     fileExtension: ext.isEmpty ? nil : ext)
+        }
+    }
+
     /// Fetches the beginning of the next song's stream (`precache`) while this one plays. Fails
     /// quietly: the song then plays from its address as before.
     private func warm(_ selection: MusicPlaybackSelection) {
@@ -1013,9 +1129,13 @@ typealias MusicTrack = TVCore.MusicTrack
         return queue.tracks[next]
     }
 
-    private func dropPrepared() {
+    private func dropPrepared(keepingSource trackID: String? = nil) {
         nextPreparation.cancel()
         warmTask?.cancel(); warmTask = nil
+        if preparedSource?.track != trackID {
+            sourcePreparation?.cancel(); sourcePreparation = nil
+            preparedSource = nil
+        }
     }
 
     // MARK: - Playback
@@ -1031,6 +1151,9 @@ typealias MusicTrack = TVCore.MusicTrack
         guard let track else { return }
         refillRadioIfDue()
         lyricsChoiceRevision += 1
+        // This book's own speed, or the one chosen last for a book with none (#10682). Chapter to
+        // chapter of one book it is the same speed, so nothing changes under the listener.
+        if let speedBook { audiobookSpeed = MusicListeningSpeed.load(book: speedBook) ?? MusicListeningSpeed.load() }
         // Listening chapters play at the chosen speed, songs at 1× (#2540): play() takes
         // defaultRate, so set it before the new item is set.
         player.defaultRate = offersSpeed ? Float(audiobookSpeed) : 1
@@ -1065,7 +1188,7 @@ typealias MusicTrack = TVCore.MusicTrack
             start(handoff.selection, at: nil, run: run, handoff: handoff)
             return
         }
-        if let source = track.source { dropPrepared(); loadSource(source, track: track, at: resumeAt, run: run); return }
+        if let source = track.source { dropPrepared(keepingSource: track.id); loadSource(source, track: track, at: resumeAt, run: run); return }
         if !track.isOwn, needsInitialPath, MusicDownloadLibrary.shared.localSelection(for: track) == nil {
             task = Task {
                 // NWPathMonitor delivers the first path asynchronously. Fall back to the default after half a second.
@@ -1194,6 +1317,16 @@ typealias MusicTrack = TVCore.MusicTrack
     /// the Channels list and, through `trackWidened`, the liked copy.
     private func widen(after selection: MusicPlaybackSelection) {
         guard let current = track, current.id == selection.track.id, current.source == nil, !current.isOwn else { return }
+        // Its own source had no stream, and a catalog's copy found by title and artist alone plays (#9543): the song in
+        // the queue and in Liked Songs stays its source's, whose stream another length would rule out next time.
+        if current.matchesOnlyByName, current.ids[selection.candidate.platform] == nil {
+            if var queue, current.artwork == nil, let artwork = selection.track.artwork {
+                var covered = current
+                covered.artwork = artwork
+                if queue.widen(covered) { self.queue = queue }
+            }
+            return
+        }
         if selection.track.ids.count > current.ids.count { adopt(selection.track) }
         findOnMusicSources()
         findCover()
@@ -1291,6 +1424,7 @@ typealias MusicTrack = TVCore.MusicTrack
             let failed = item.status == .failed, detail = item.error.map { String(describing: type(of: $0)) + " " + (($0 as NSError).code.description) }
             let reset = (item.error as NSError?)?.code == Self.mediaServicesWereReset
             let soundOutput = SoundOutputFailure.isBehind(item.error), codes = SoundOutputFailure.summary(item.error)
+            let unopened = ContainerRescue.refusedContainer(item.error)
             Task { @MainActor [weak self] in
                 guard let self, self.generation == run, failed else { return }
                 if reset {
@@ -1299,7 +1433,9 @@ typealias MusicTrack = TVCore.MusicTrack
                     return
                 }
                 if soundOutput, self.soundOutputFailed(codes, run: run) { return }
-                self.playbackFailed("item failed \(detail ?? "-")", run: run)
+                let reason = "item failed \(detail ?? "-")"
+                if unopened, self.reopenChapter(after: reason, run: run) { return }
+                self.playbackFailed(reason, run: run)
             }
         }
         observers.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
@@ -1393,6 +1529,8 @@ typealias MusicTrack = TVCore.MusicTrack
     private static func makeItem(url: URL, headers: [String: String], precise: Bool) -> (item: AVPlayerItem, mayPassEnd: Bool) {
         var options: [String: Any] = [:]
         if !headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = headers }
+        // What the address's first bytes said it holds, once AVPlayer refused it (`reopenChapter`).
+        if let type = MediaTypeHint.mimeType(for: url) { options[AVURLAssetOverrideMIMETypeKey] = type }
         // Exact timing only for a file here. Asked of a stream, it kept most FLAC streams silent past the start window
         // on iPhone from the build that brought it (#4753, #4760, #4912): every FLAC stream had sounded within 5 s
         // before it, in each of those logs, while MP3 streams and downloaded FLACs went on as before. Without it a
@@ -1464,18 +1602,23 @@ typealias MusicTrack = TVCore.MusicTrack
 
     /// A TVBox episode: its source gives the stream, unless the page that started the queue already has it.
     private func loadSource(_ source: MusicSourceEpisode, track: MusicTrack, at resumeAt: Double?, run: UUID) {
+        // The stream prepared while the chapter before played (#10263), while its address is still fresh.
+        let prepared = preparedSource.flatMap { $0.track == track.id && Date().timeIntervalSince($0.at) < 600 ? $0.channel : nil }
+        preparedSource = nil
         let given = givenStream?.track == track.id ? givenStream?.channel : nil
         givenStream = nil
         let resolve = resolveSource
         task = Task {
             do {
                 let stream: Channel
-                if let given { stream = given }
+                if let given = given ?? prepared { stream = given }
                 else if let resolve { stream = try await resolve(source) }
                 else { throw CancellationError() }
+                let local = given == nil && prepared != nil ? await self.precache.served(stream.url) : nil
                 guard self.generation == run else { return }
                 // The source's own place to continue from (a podcast episode's, #7406), unless the listener asked for one.
-                self.startSource(stream, track: track, at: resumeAt ?? (given == nil ? stream.resumePosition : nil), run: run)
+                // Live radio (#9083) always plays from now.
+                self.startSource(stream, track: track, at: source.isRadio ? nil : resumeAt ?? (given == nil ? stream.resumePosition : nil), run: run, local: local)
             } catch {
                 guard self.generation == run else { return }
                 self.songFailed(MusicProviderError(error), run: run, message: error.localizedDescription)
@@ -1483,7 +1626,8 @@ typealias MusicTrack = TVCore.MusicTrack
         }
     }
 
-    private func startSource(_ stream: Channel, track: MusicTrack, at seconds: Double?, run: UUID) {
+    /// `local`: the relay's address of the beginning fetched ahead (`prepareSourceNext`), played in its place.
+    private func startSource(_ stream: Channel, track: MusicTrack, at seconds: Double?, run: UUID, local: URL? = nil) {
         tearDownItem()
         sourceStream = stream
         // Addresses only the video player can open (its own schemes for drives and remuxed streams) go there.
@@ -1491,8 +1635,8 @@ typealias MusicTrack = TVCore.MusicTrack
             handOff(stream, reason: "scheme \(stream.url.scheme ?? "-")", picture: false)
             return
         }
-        let item = setItem(url: stream.url, headers: stream.headers, precise: stream.url.pathExtension.lowercased() == "flac",
-                           metadata: track, at: seconds, run: run)
+        let item = setItem(url: stream.url, local: local, headers: stream.headers,
+                           precise: stream.url.pathExtension.lowercased() == "flac", metadata: track, at: seconds, run: run)
         Diagnostics.shared.record(.info, "music", "start source host=\(stream.url.host() ?? "-")")
         // A stream with a picture belongs in the video player. AVPlayer gives the picture's size once it has one:
         // at once for a file, and for HLS when a variant with video loads; a song's cover art has none.
@@ -1500,20 +1644,50 @@ typealias MusicTrack = TVCore.MusicTrack
             let size = item.presentationSize
             guard size.width > 0, size.height > 0 else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.generation == run, self.sourceStream == stream else { return }
+                // An audiobook has no place in the video player: its chapter goes on here, picture or not.
+                guard let self, self.generation == run, self.sourceStream == stream, stream.historyContext != nil else { return }
                 self.handOff(stream, reason: "picture \(Int(size.width))x\(Int(size.height))", picture: true)
             }
         }
     }
 
+    /// An audiobook chapter AVPlayer couldn't open: some hosts send sound as `application/octet-stream` under a name it
+    /// doesn't know (`.m4s`), and it goes by those two alone (-11828). The first bytes say what it is, and it opens again
+    /// told so (`ContainerRescue`), as the video player does; an episode of a TVBox source goes there for that. Once an
+    /// address. False when there is nothing to try.
+    private func reopenChapter(after reason: String, run: UUID) -> Bool {
+        guard let stream = sourceStream, stream.historyContext == nil, let track, ["http", "https"].contains(stream.url.scheme?.lowercased() ?? ""),
+              MediaTypeHint.mimeType(for: stream.url) == nil else { return false }
+        let at = currentSeconds > 1 ? currentSeconds : position
+        startWatch?.cancel()
+        task = Task { [weak self] in
+            let type = await ContainerRescue.containerType(of: stream.url, headers: stream.headers)
+            guard let self, !Task.isCancelled, self.generation == run, self.sourceStream == stream else { return }
+            guard let type else { self.playbackFailed(reason, run: run); return }
+            Diagnostics.shared.record(.info, "music", "audiobook chapter opens again as \(type): \(reason)")
+            MediaTypeHint.set(type, for: stream.url)
+            self.startSource(stream, track: track, at: at > 1 ? at : nil, run: run)
+        }
+        return true
+    }
+
+    /// An audiobook chapter that can't play: stops on it and says so. Now Playing used to close without a word (#9669).
+    func chapterFailed(_ reason: String) {
+        tearDownItem()
+        sourceStream = nil
+        fail(MusicProviderError.invalidResponse(reason), message: L10n.text("This file can't be played."))
+    }
+
     /// The source's episode playing, in the video player instead.
     func openInVideoPlayer() {
-        guard let stream = sourceStream else { return }
+        guard let stream = sourceStream, stream.historyContext != nil else { return }
         handOff(stream, reason: "viewer", picture: false)
     }
 
     /// Stops here and opens the episode in the video player where it was. Nothing of it stays in Continue Playing.
+    /// An audiobook's chapter never goes there: it has no history entry to keep its place under.
     private func handOff(_ stream: Channel, reason: String, picture: Bool) {
+        guard stream.historyContext != nil else { chapterFailed(reason); return }
         let at = currentSeconds > 1 ? currentSeconds : position, covered = presentsPlayer
         Diagnostics.shared.record(.info, "music", "source to the video player: \(reason)")
         sourceStream = nil
@@ -1712,8 +1886,14 @@ typealias MusicTrack = TVCore.MusicTrack
             return
         case .play: next(); return
         case .stop:
-            // Similar Songs ran out before its next songs came: they play as soon as they do.
-            if radio != nil { radio?.waiting = true; refillRadioIfDue() }
+            // Similar Songs ran out before its next songs came: they play as soon as they do. Nothing plays until
+            // then, and iOS suspends an app in the background within seconds of its sound stopping (`Phase`), so the
+            // wait for the batch is held as finding a song is (#9162).
+            if radio != nil {
+                radio?.waiting = true
+                Diagnostics.shared.record(.info, "music", "similar songs: queue ended, waiting for the next batch")
+                refillRadioIfDue()
+            }
         }
         phase = .paused
         recordedPlay = false; scrobbled = false; listenCounted = false; lastSavedPosition = -10
@@ -1941,7 +2121,7 @@ typealias MusicTrack = TVCore.MusicTrack
     }
 
     /// Whether the book playing keeps intro and outro times: a source's, not a song.
-    var canSkip: Bool { track?.source != nil && sourceStream != nil }
+    var canSkip: Bool { track?.source.map { !$0.isRadio } ?? false && sourceStream != nil }
     var skipPosition: Double { position }
     var skipDuration: Double { duration ?? 0 }
 
@@ -2304,7 +2484,9 @@ typealias MusicTrack = TVCore.MusicTrack
 
     private func activateAudioSession() {
         #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        // Play Alongside Other Apps (#8266): mix instead of interrupting, when the listener asked for it.
+        // Respect Silent Switch (#7707) picks the category that obeys the switch, mixing still if asked.
+        try? SilentSwitch.session(movie: false, mixesWithOthers: sound.settings.mixWithOthers).apply()
         try? AVAudioSession.sharedInstance().setActive(true)
         // Beside the video player's line, for reports of video far louder than music (#5314, #5768).
         Diagnostics.shared.record(.info, "music", "audio start player=\(player.volume) route=\(PlaybackSession.audioRoute())\(PlaybackSession.audioLevels())")

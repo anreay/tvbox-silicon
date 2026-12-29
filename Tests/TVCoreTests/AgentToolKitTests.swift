@@ -157,12 +157,14 @@ import Testing
     let catalog = try String(contentsOf: root.appending(path: "App/Agent/Tools/SettingsCatalog.swift"), encoding: .utf8)
     // The Settings pages and their subpages in files of their own, so a subpage's keys can't slip past.
     let pages = ["App/SettingsView.swift", "App/DanmakuSettingsView.swift", "App/SubtitleSourcesView.swift",
-                 "App/DotPatterns.swift", "App/PlaybackTagStyleView.swift"]
+                 "App/DotPatterns.swift", "App/PlaybackTagStyleView.swift", "App/CacheSettingsView.swift"]
     // Not values the assistant sets: pages' own state, servers and addresses, and choices made in the player's menus.
-    let leftAlone: Set<String> = ["DanmakuService.preferredSourceKey", "DanmakuService.serverKey", "DanmakuService.serversKey",
+    let leftAlone: Set<String> = ["ViewerDanmaku.openKey", "DanmakuService.preferredSourceKey", "DanmakuService.serverKey", "DanmakuService.serversKey",
                                   // The tab bar's order, which Hide or Show Sections reads to list the sections as the
                                   // bar has them; the editor arranges it, it isn't a setting the assistant sets.
                                   "PhoneTabs.storageKey",
+                                  // More's Send Feedback, hidden with the sections on that page.
+                                  "MoreFeedbackPlacement.hiddenKey",
                                   "PlaybackSpeed.key", "ColorThemes.key", "ColorThemes.customKey",
                                   // The assistant's own switches: it must never turn itself off or stop asking first.
                                   "AgentSettings.enabledKey", "AgentSettings.asksKey", "AgentSettings.chatGPTSignInKey",
@@ -200,7 +202,9 @@ import Testing
     let first = AgentIDTable()
     first.persist(in: folder)
     let id = first.handle("n", ["book_src", "https://example.com/book/1"])
-    try await Task.sleep(for: .milliseconds(1600))
+    // The save runs about a second later in the background, later still on a busy machine: wait for its file.
+    let file = folder.appendingPathComponent("ids.json")
+    for _ in 0..<300 where !FileManager.default.fileExists(atPath: file.path) { try await Task.sleep(for: .milliseconds(100)) }
     let next = AgentIDTable()
     next.persist(in: folder)
     #expect(next.parts(for: id) == ["book_src", "https://example.com/book/1"])

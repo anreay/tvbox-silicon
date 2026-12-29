@@ -11,7 +11,7 @@ struct DiscoverPersonView: View {
     let profile: URL?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var person: TMDBCatalog.PersonProfile?
-    @State private var paint: DiscoverPaint?
+    @State private var paint: DiscoverTint?
     @State private var loading = true
     @State private var failed = false
     @State private var revision = 0
@@ -97,7 +97,7 @@ struct DiscoverPersonView: View {
         // The page paints itself dark whatever the system setting: the bar takes the dark scheme's ink in both modes,
         // and keeps its background, so the credits don't run under the clock once scrolled (as DiscoverListView,
         // #3972).
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #endif
         .task(id: revision) {
             loading = true; failed = false
@@ -107,7 +107,7 @@ struct DiscoverPersonView: View {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { person = loaded; loading = false }
                 // Use the central collage poster's palette so the wall and timeline share one colour.
                 let posters = wallPosters
-                if !posters.isEmpty { paint = await DiscoverPainter.shared.paint(posters[min(4, posters.count - 1)]) }
+                if !posters.isEmpty { paint = await DiscoverPainter.shared.tint(posters[min(4, posters.count - 1)]) }
             } catch { if !Task.isCancelled { loading = false; failed = true } }
         }
         #if !os(tvOS)

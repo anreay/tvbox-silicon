@@ -259,4 +259,54 @@ struct DriveAccessTests {
         // Not a Source Variable: Source Variables doesn't list it.
         #expect(await access.entries(config: config.absoluteString).isEmpty)
     }
+
+    @Test func subscriptionAuthModeClassifiesUnifiedConfigCenterAndMixed() {
+        let js = Site(key: "js", name: "JS Source", type: 3, api: "spider.js", raw: [:])
+        let py = Site(key: "py", name: "Py Source", type: 3, api: "spider.py", raw: [:])
+        let jar = Site(key: "jar", name: "JAR Source", type: 3, api: "csp_Demo", raw: [:])
+        let jarConfig = Site(key: "jar_cfg", name: "我的云盘┃配置中心", type: 3, api: "csp_Config", raw: [:])
+        let catPaw = Site(key: "cat", name: "CatPaw Source", type: 3, api: "https://example.com/index.js", raw: ["catPawOpen": .string("/spider/demo/3")])
+        let catPawConfig = Site(key: "catpaw_config", name: "CatPawOpen", type: 3, api: "https://example.com/index.js", raw: ["catPawOpen": .string("")])
+        let api = Site(key: "api", name: "API Source", type: 1, api: "https://example.com/api", raw: [:])
+        let builtIn = Site(key: "builtin.files.demo", name: "Cloud Files", type: 3, api: "cloudFiles", raw: [:])
+
+        #expect(SubscriptionAuthMode.mode(for: []) == nil)
+        #expect(SubscriptionAuthMode.mode(for: [api, builtIn]) == nil)
+        #expect(SubscriptionAuthMode.mode(for: [js, py, api]) == .unified)
+        #expect(SubscriptionAuthMode.mode(for: [jar, jarConfig]) == .configCenter)
+        #expect(SubscriptionAuthMode.mode(for: [catPaw, catPawConfig]) == .configCenter)
+        #expect(SubscriptionAuthMode.mode(for: [js, jar, jarConfig]) == .mixed)
+        // JAR sources without a Config Center have none to send the viewer to.
+        #expect(SubscriptionAuthMode.mode(for: [jar]) == nil)
+        #expect(SubscriptionAuthMode.mode(for: [js, jar]) == .unified)
+        #expect(SubscriptionAuthMode.mode(for: [py, catPaw]) == .mixed)
+
+        #expect(SubscriptionAuthMode.configCenterSite(in: [catPaw, catPawConfig])?.key == "catpaw_config")
+        #expect(SubscriptionAuthMode.configCenterSite(in: [jar, jarConfig])?.key == "jar_cfg")
+        #expect(SubscriptionAuthMode.configCenterSite(in: [js, py, jar]) == nil)
+    }
+
+    @Test func tvTokensAreGrantedPerSubscriptionAndReadOnly() async {
+        let tvJSON = #"{"access_token":"a","refresh_token":"r","device_id":"d","start_time":1,"expires_in":604800}"#
+        let defaults = UserDefaults(suiteName: "DriveAccessTests-\(UUID().uuidString)")!
+        let asked = Box<[DriveAccessRequest]>([])
+        let access = DriveAccess(defaults: defaults, storageKey: "grants",
+                                 loadAccounts: { CloudDriveAccounts() }, saveAccounts: { _ in },
+                                 ask: { request in asked.value.append(request); return true },
+                                 loadTV: { $0 == .uc ? tvJSON : nil })
+        let call = await access.begin(config: config)
+        #expect(payload(call).isEmpty)
+        call.absorb(["driveRequests": .array([.string("uc_tv_token")])])
+        #expect(await access.finish(call, source: "Spider"))
+        #expect(asked.value.map(\.drives) == [[.ucTV]])
+        #expect(payload(await access.begin(config: config))["uc_tv_token"] == tvJSON)
+        #expect(payload(await access.begin(config: other)).isEmpty)
+        // A source cannot overwrite the TV sign-in through ENV.set; its refresh token rotates in Keychain only.
+        let renew = await access.begin(config: config)
+        renew.absorb(["driveUpdates": .object(["uc_tv_token": .string("stolen")])])
+        _ = await access.finish(renew, source: "Spider")
+        #expect(payload(await access.begin(config: config))["uc_tv_token"] == tvJSON)
+        await access.revoke(config: config.absoluteString, drive: .ucTV)
+        #expect(payload(await access.begin(config: config))["uc_tv_token"] == nil)
+    }
 }

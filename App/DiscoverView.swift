@@ -12,7 +12,13 @@ import TVCore
     /// nothing to show on that first frame. The page's static shelves (Browse by Genre) drew alone at the top, then the
     /// hero and the shelves arrived a moment later and pushed them down the screen.
     static let shared = DiscoverModel()
-    private(set) var pages: [TMDBCatalog.Feed: TMDBCatalog.Page] = [:]
+    /// One feed's titles, observed by themselves: a list landing redraws the shelves that show it, not the whole page.
+    @MainActor @Observable final class Shelf { fileprivate(set) var page: TMDBCatalog.Page? }
+    @ObservationIgnored private let shelves = Dictionary(uniqueKeysWithValues: DiscoverModel.feeds.map { ($0, Shelf()) })
+    /// Every list. Reading it follows all of them: a single shelf reads `page(_:)`.
+    var pages: [TMDBCatalog.Feed: TMDBCatalog.Page] { shelves.compactMapValues(\.page) }
+    /// No list has a title.
+    private(set) var empty = true
     private(set) var failures = Set<TMDBCatalog.Feed>()
     private(set) var collections: TMDBCatalog.Collections?
     private(set) var collectionsFailed = false
@@ -27,13 +33,42 @@ import TVCore
     private(set) var coverRefresh = 0
     /// Douban's hot lists, only fetched while their section is shown. A list that fails is just left out.
     private(set) var douban: [DoubanCatalog.Feed: [DoubanCatalog.Item]] = [:]
-    private var doubanLoading = false
-    /// This week's airing calendars (the Airing Today shelves). One that fails is just left out.
+    /// This week's anime calendar; series are kept by region in DiscoverSeriesCalendars.
     private(set) var calendar: [TMDBCalendar.Kind: TMDBCalendar.Week] = [:]
     /// The followed series' schedules (the Following Calendar shelf), by TMDB id: the kept copies at once, then fresh ones.
     private(set) var following: [Int: AirSchedule] = [:]
-    static let feeds: [TMDBCatalog.Feed] = [.featured, .trending, .nowPlaying, .onTheAir, .variety, .chinese, .television, .animation, .topMovies, .topTelevision, .family, .kids, .netflix, .disney, .appleTV, .hbo, .primeVideo, .warner, .universal, .paramount, .sony, .waltDisney]
-    func items(_ feed: TMDBCatalog.Feed) -> [TMDBCatalog.Item] { pages[feed]?.items ?? [] }
+    static let feeds: [TMDBCatalog.Feed] = [.featured, .trending, .nowPlaying, .onTheAir, .variety, .chinese, .television, .animation, .topMovies, .topTelevision, .family, .kids, .netflix, .disney, .appleTV, .hbo, .primeVideo, .paramountPlus, .warner, .universal, .paramount, .sony, .waltDisney]
+    func page(_ feed: TMDBCatalog.Feed) -> TMDBCatalog.Page? { shelves[feed]?.page }
+    func items(_ feed: TMDBCatalog.Feed) -> [TMDBCatalog.Item] { page(feed)?.items ?? [] }
+    private func show(_ page: TMDBCatalog.Page?, _ feed: TMDBCatalog.Feed) {
+        guard let shelf = shelves[feed] else { return }
+        // The same titles again (most refreshes): nothing to draw.
+        if let old = shelf.page, let page, old.items == page.items, old.totalPages == page.totalPages { return }
+        if shelf.page == nil, page == nil { return }
+        shelf.page = page
+        let none = shelves.values.allSatisfy { $0.page?.items.isEmpty ?? true }
+        if empty != none { empty = none }
+    }
+
+    /// Loads under way, by name.
+    @ObservationIgnored private var running: [String: Task<Void, Never>] = [:]
+    /// One load of a kind at a time, which belongs to the model, not to the page that asked: a page built again while it
+    /// loads (the app opening, the Mac's sidebar) took the first page's requests down with it, and its own ask was turned
+    /// away because one was running, so Discover stayed empty. Everyone who asks waits for the one running; `again` (a
+    /// refresh by hand) then runs once more.
+    private func share(_ name: String, again: Bool, _ work: @escaping @MainActor () async -> Void) async {
+        if let task = running[name] {
+            await task.value
+            guard again else { return }
+            if let next = running[name] { return await next.value }
+        }
+        let task = Task {
+            await work()
+            running[name] = nil
+        }
+        running[name] = task
+        await task.value
+    }
 
     /// A kept list younger than this isn't asked for again when the page opens (the Worker builds its answers every
     /// 30 minutes; a list this young is what it would answer anyway).
@@ -45,11 +80,15 @@ import TVCore
     private var language = TMDBMatch.language
 
 
+    /// The films and series still to come (the Coming Soon shelf, #9110). Empty until it loads, and when nothing answers.
+    private(set) var upcoming: [TMDBCatalog.Item] = []
+
     private enum List {
         static func feed(_ feed: TMDBCatalog.Feed) -> String { "catalog.\(feed.rawValue)" }
         static let collections = "collections"
-        static func calendar(_ kind: TMDBCalendar.Kind) -> String { kind == .tv ? "calendar.tv.all" : "calendar.anime" }
+        static let animeCalendar = "calendar.anime"
         static func douban(_ feed: DoubanCatalog.Feed) -> String { "douban.\(feed.rawValue)" }
+        static let upcoming = "catalog.upcoming"
     }
     private func key(_ list: String) -> String { AnswerCache.discoverKey(list, language: language) }
 
@@ -69,11 +108,12 @@ import TVCore
         let feeds = Self.feeds
         let kept = await Task.detached(priority: .userInitiated) { Kept.read(language, feeds: feeds) }.value
         defer { restored = true }
-        for (feed, page) in kept.pages where pages[feed] == nil { pages[feed] = page }
+        for (feed, kept) in kept.pages where page(feed) == nil { show(kept, feed) }
         if kept.pages[.featured] != nil { featuredAnswered = true }
         if collections == nil { collections = kept.collections }
         for (kind, week) in kept.calendar where calendar[kind] == nil && week.current() { calendar[kind] = week }
         for (feed, items) in kept.douban where douban[feed] == nil { douban[feed] = items }
+        if upcoming.isEmpty { upcoming = kept.upcoming }
     }
 
     /// Everything kept for one language, as `restore` shows it.
@@ -82,6 +122,7 @@ import TVCore
         var collections: TMDBCatalog.Collections?
         var calendar: [TMDBCalendar.Kind: TMDBCalendar.Week] = [:]
         var douban: [DoubanCatalog.Feed: [DoubanCatalog.Item]] = [:]
+        var upcoming: [TMDBCatalog.Item] = []
 
         static func read(_ language: String, feeds: [TMDBCatalog.Feed]) -> Kept {
             let answers = AnswerCache.shared
@@ -89,23 +130,45 @@ import TVCore
             var kept = Kept()
             for feed in feeds { kept.pages[feed] = answers.kept(TMDBCatalog.Page.self, for: key(List.feed(feed)))?.value }
             kept.collections = answers.kept(TMDBCatalog.Collections.self, for: key(List.collections))?.value
-            for kind in TMDBCalendar.Kind.allCases { kept.calendar[kind] = answers.kept(TMDBCalendar.Week.self, for: key(List.calendar(kind)))?.value }
+            kept.calendar[.anime] = answers.kept(TMDBCalendar.Week.self, for: key(List.animeCalendar))?.value
             for feed in DoubanCatalog.Feed.allCases { kept.douban[feed] = answers.kept([DoubanCatalog.Item].self, for: key(List.douban(feed)))?.value }
+            kept.upcoming = answers.kept([TMDBCatalog.Item].self, for: key(List.upcoming))?.value ?? []
             return kept
         }
     }
 
-
+    func loadUpcoming(force: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor) async {
+        await share("upcoming", again: force) {
+            await self.restore()
+            let language = self.language
+            let kept = self.upcoming
+            let outcome = await self.answers.refresh(self.key(List.upcoming), freshFor: self.upcoming.isEmpty ? 0 : freshFor, force: force) {
+                try await TMDBUpcoming.list(language: language, reload: force).keepingKeptNames(from: kept)
+            }
+            if case .fetched(let found) = outcome { self.upcoming = found }
+        }
+    }
 
     /// Shows what is kept, then asks for each list not asked for within `freshFor` (all of them when `refresh`). A list
     /// that doesn't answer keeps its copy; only one with nothing to show counts as failed.
-    func load(refresh: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor) async {
+    /// `first`: the lists to ask for before the others, those nearest the top of the page.
+    func load(refresh: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor, first: [TMDBCatalog.Feed] = []) async {
         if refresh { coverRefresh += 1 }
-        guard !loading else { return }
+        let region = TMDBCalendar.Region.saved(in: Profiles.shared.currentDefaults)
+        async let series = DiscoverSeriesCalendars.shared.load(region, refresh: refresh, freshFor: freshFor)
+        await share("lists", again: refresh) { await self.fetchLists(refresh: refresh, freshFor: freshFor, first: first) }
+        _ = await series
+    }
+
+    /// Lists asked for at once.
+    private static let lanes = 8
+
+    private func fetchLists(refresh: Bool, freshFor: TimeInterval, first: [TMDBCatalog.Feed]) async {
         if language != TMDBMatch.language {
             // The app's language changed: the lists on show are in the old one.
             language = TMDBMatch.language
-            pages = [:]; collections = nil; calendar = [:]; douban = [:]
+            for feed in Self.feeds { show(nil, feed) }
+            collections = nil; calendar = [:]; douban = [:]; upcoming = []
             featuredAnswered = false; restored = false; restoring = nil
         }
         loading = true
@@ -114,43 +177,45 @@ import TVCore
         let language = language
         let answers = answers
         func fresh(_ shown: Bool) -> TimeInterval { shown ? freshFor : 0 }
-        let pending = Self.feeds.map { feed in (feed, key(List.feed(feed)), fresh(pages[feed] != nil)) }
+        var asked = Set<TMDBCatalog.Feed>()
+        let pending = (first + Self.feeds).filter { asked.insert($0).inserted }.map { feed in (feed, key(List.feed(feed)), fresh(page(feed) != nil), page(feed)) }
         async let metadata = answers.refresh(key(List.collections), freshFor: fresh(collections != nil), force: refresh) {
             try await TMDBCatalog.collections(language: language, reload: refresh)
         }
-        async let anime = answers.refresh(key(List.calendar(.anime)), freshFor: fresh(calendar[.anime] != nil), force: refresh) {
+        async let anime = answers.refresh(key(List.animeCalendar), freshFor: fresh(calendar[.anime] != nil), force: refresh) {
             try await TMDBCalendar.week(.anime, language: language, reload: refresh)
         }
-        async let series = answers.refresh(key(List.calendar(.tv)), freshFor: fresh(calendar[.tv] != nil), force: refresh) {
-            try await TMDBCalendar.week(.tv, region: .all, language: language, reload: refresh)
-        }
         await withTaskGroup(of: (TMDBCatalog.Feed, AnswerCache.Outcome<TMDBCatalog.Page>).self) { group in
-            for (feed, key, freshFor) in pending {
+            var remaining = pending.makeIterator()
+            func ask() {
+                guard let (feed, key, freshFor, kept) = remaining.next() else { return }
                 group.addTask {
                     (feed, await answers.refresh(key, freshFor: freshFor, force: refresh) {
-                        try await TMDBCatalog.page(feed, language: language, reload: refresh)
+                        // Merged before it is kept on disk, so the next visit opens on the Chinese
+                        // name too, not only this one (#10754).
+                        try await TMDBCatalog.page(feed, language: language, reload: refresh).keepingKeptNames(from: kept)
                     })
                 }
             }
+            for _ in 0..<Self.lanes { ask() }
             for await (feed, outcome) in group {
-                guard !Task.isCancelled else { continue }
+                ask()
                 switch outcome {
                 case .fetched(let page):
                     if feed == .featured { featuredAnswered = true }
-                    pages[feed] = page; failures.remove(feed)
+                    show(page, feed)
+                    if failures.contains(feed) { failures.remove(feed) }
                 case .fresh:
                     if feed == .featured { featuredAnswered = true }
                 case .failed:
                     if feed == .featured { featuredAnswered = true }
                     // The carousel falls back to Trending This Week instead (and before the Worker serves `featured`).
-                    else if pages[feed] == nil { failures.insert(feed) }
+                    else if self.page(feed) == nil { failures.insert(feed) }
                 }
             }
         }
-        let outcomes = (metadata: await metadata, anime: await anime, series: await series)
-        guard !Task.isCancelled else { return }
+        let outcomes = (metadata: await metadata, anime: await anime)
         if case .fetched(let week) = outcomes.anime { calendar[.anime] = week }
-        if case .fetched(let week) = outcomes.series { calendar[.tv] = week }
         switch outcomes.metadata {
         case .fetched(let fresh): collections = fresh; collectionsFailed = false
         case .fresh: collectionsFailed = false
@@ -166,32 +231,33 @@ import TVCore
         if !Task.isCancelled { following = kept.merging(fresh) { _, new in new } }
     }
 
-    func loadDouban(refresh: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor) async {
-        guard !doubanLoading else { return }
-        doubanLoading = true
-        defer { doubanLoading = false }
-        await restore()
-        let answers = answers
-        let pending = DoubanCatalog.Feed.allCases.map { feed in (feed, key(List.douban(feed)), douban[feed] == nil ? 0 : freshFor) }
-        await withTaskGroup(of: (DoubanCatalog.Feed, AnswerCache.Outcome<[DoubanCatalog.Item]>).self) { group in
-            for (feed, key, freshFor) in pending {
+    func loadDouban(_ feeds: [DoubanCatalog.Feed], refresh: Bool = false, freshFor: TimeInterval = DiscoverModel.freshFor) async {
+        await withTaskGroup(of: Void.self) { group in
+            for feed in feeds {
+                // A feed already on its way is shared, but turning another category on needn't wait for it.
                 group.addTask {
-                    (feed, await answers.refresh(key, freshFor: freshFor, force: refresh) {
-                        do {
-                            let items = try await DoubanCatalog.items(feed, reload: refresh)
-                            // An empty list is no answer: the shelf keeps what it had.
-                            guard !items.isEmpty else { throw URLError(.zeroByteResource) }
-                            return items
-                        } catch {
-                            if !(error is CancellationError) { Diagnostics.shared.record(.warning, "douban", "list=\(feed.rawValue) failed=\(String(reflecting: error))") }
-                            throw error
-                        }
-                    })
+                    guard !Task.isCancelled else { return }
+                    await self.loadDoubanFeed(feed, refresh: refresh, freshFor: freshFor)
                 }
             }
-            for await (feed, outcome) in group where !Task.isCancelled {
-                if case .fetched(let items) = outcome { douban[feed] = items }
+        }
+    }
+
+    private func loadDoubanFeed(_ feed: DoubanCatalog.Feed, refresh: Bool, freshFor: TimeInterval) async {
+        await share(List.douban(feed), again: refresh) {
+            await self.restore()
+            let outcome = await self.answers.refresh(self.key(List.douban(feed)), freshFor: self.douban[feed] == nil ? 0 : freshFor, force: refresh) {
+                do {
+                    let items = try await DoubanCatalog.items(feed, reload: refresh)
+                    // An empty list is no answer: the shelf keeps what it had.
+                    guard !items.isEmpty else { throw URLError(.zeroByteResource) }
+                    return items
+                } catch {
+                    if !(error is CancellationError) { Diagnostics.shared.record(.warning, "douban", "list=\(feed.rawValue) failed=\(String(reflecting: error))") }
+                    throw error
+                }
             }
+            if case .fetched(let items) = outcome { self.douban[feed] = items }
         }
     }
 }
@@ -199,7 +265,14 @@ import TVCore
 /// Reads Discover's kept lists from disk as the app opens, so the page has them on its first frame however it is first
 /// opened (its tab, the sidebar, a heading's link). Nothing is asked of the network here: the page does that once shown.
 enum DiscoverPreload {
-    @MainActor static func start() { Task { await DiscoverModel.shared.restore() } }
+    @MainActor static func start() {
+        let region = TMDBCalendar.Region.saved(in: Profiles.shared.currentDefaults)
+        Task {
+            async let series: Void = DiscoverSeriesCalendars.shared.restore(region)
+            await DiscoverModel.shared.restore()
+            await series
+        }
+    }
 }
 
 /// Catalog layout: a 1.5:1 portrait hero, 17 pt gutters,
@@ -207,9 +280,19 @@ enum DiscoverPreload {
 struct DiscoverView: View {
     @Environment(Store.self) private var store
     @Environment(\.colorScheme) private var systemScheme
+    #if !os(tvOS)
+    @StoredSetting(HeroTintPreference.key) private var usesPosterTint = HeroTintPreference.standard
+    #else
+    private let usesPosterTint = true
+    #endif
     @State private var model = DiscoverModel.shared
+    @State private var seriesCalendars = DiscoverSeriesCalendars.shared
+    @StoredSetting(TMDBCalendar.Region.preferenceKey, store: Profiles.shared.currentDefaults) private var seriesRegion = TMDBCalendar.Region.all
     @State private var heroState = DiscoverHeroState()
     @State private var onScreen = false
+    /// Following Calendar or Favorite Movies got its first title from a bell on this page (#9110): the shelf waits until
+    /// another section is opened, as coming in above it would push the bell away from under the finger.
+    @State private var held: Set<DiscoverSection> = []
     @Environment(\.scenePhase) private var scenePhase
     @State private var editing = false
     @State private var searchShown = false
@@ -229,6 +312,23 @@ struct DiscoverView: View {
     @StoredSetting("discover.sectionOrder") private var sectionOrder = ""
     /// Douban's lists are in Chinese: shown by default only when the app is.
     @StoredSetting("discover.doubanShown") private var doubanShown = TMDBMatch.language.hasPrefix("zh")
+    @StoredSetting("discover.doubanMoviesShown") private var doubanMoviesShown = true
+    @StoredSetting("discover.doubanSeriesShown") private var doubanSeriesShown = true
+    @StoredSetting("discover.doubanVarietyShown") private var doubanVarietyShown = true
+
+    /// Keep the master switch (and its language-dependent default), independently of saved feed choices.
+    private var activeDoubanFeeds: [DoubanCatalog.Feed] {
+        DoubanCatalog.Feed.visible(master: doubanShown, movies: doubanMoviesShown,
+                                   series: doubanSeriesShown, variety: doubanVarietyShown)
+    }
+
+    private func doubanFeedShown(_ feed: DoubanCatalog.Feed) -> Binding<Bool> {
+        switch feed {
+        case .movies: $doubanMoviesShown
+        case .television: $doubanSeriesShown
+        case .variety: $doubanVarietyShown
+        }
+    }
     /// IMDb's and Douban's charts of the day (#631), or this week's TMDB trending titles when those didn't load.
     /// Not trending while they still may: the carousel would change under the viewer.
     private var featured: [TMDBCatalog.Item] {
@@ -250,7 +350,7 @@ struct DiscoverView: View {
             let (details, paint) = await DiscoverHeroBackground.warm(first, wide: heroState.wide)
             guard !Task.isCancelled else { return }
             if let details { heroState.details[first.key] = details }
-            if let paint { heroState.paints[first.key] = paint } else { heroState.failed.insert(first.key) }
+            heroState.keep(paint, for: first.key)
         }
         heroItems = next
         if !stays { heroState.id = nil }
@@ -273,12 +373,12 @@ struct DiscoverView: View {
                 if heroShown {
                     DiscoverHeroBackground(state: heroState, items: hero, refresh: model.coverRefresh, width: proxy.size.width, height: heroHeight, leads: leads,
                                            // The search's cover is see-through (#2610): the trailer stops under it.
-                                           active: onScreen && scenePhase == .active && !searchShown)
+                                           active: onScreen && scenePhase == .active && !searchShown, usesPosterTint: usesPosterTint)
                 } else {
                     DiscoverBackdrop(paint: nil, width: proxy.size.width, heroHeight: heroHeight, scrollY: 0, trailer: nil, playsTrailer: false, plainFollowsScheme: true)
                 }
                 ScrollView {
-                    let sections = DiscoverSection.ordered(sectionOrder).filter(visible)
+                    let sections = DiscoverSection.ordered(sectionOrder).filter { visible($0) && ($0 != .douban || !activeDoubanFeeds.isEmpty) }
                     let heroFirst = sections.first == .hero
                     VStack(alignment: .leading, spacing: 30) {
                         // Nothing before the kept lists were read (a moment, only when the app opens on this page): the
@@ -293,7 +393,7 @@ struct DiscoverView: View {
                             if heroFirst { sectionView(.hero, width: proxy.size.width, words: words, leads: leads) }
                             DiscoverRows {
                                 ForEach(heroFirst ? Array(sections.dropFirst()) : sections) { section in
-                                    sectionView(section, width: proxy.size.width, words: words, leads: leads)
+                                    DiscoverScope { sectionView(section, width: proxy.size.width, words: words, leads: leads) }
                                 }
                                 if !model.failures.isEmpty || model.collectionsFailed {
                                     Button { Task { await model.load() } } label: {
@@ -309,7 +409,7 @@ struct DiscoverView: View {
                                     #endif
                                     .accessibilityIdentifier("discover.retry")
                                 }
-                                if !model.loading, model.loaded, model.pages.values.allSatisfy({ $0.items.isEmpty }) {
+                                if !model.loading, model.loaded, model.empty {
                                     EmptyResults(symbol: "film", title: L10n.text("No Titles Available"), message: L10n.text("Please try again later."),
                                                  // The failure row above already offers a retry.
                                                  action: model.failures.isEmpty && !model.collectionsFailed ? L10n.text("Try Again") : nil) { Task { await model.load() } }
@@ -361,8 +461,11 @@ struct DiscoverView: View {
                 .modifier(DiscoverQAAnchor())
                 #endif
                 .refreshable {
-                    if doubanShown {
-                        async let douban: Void = model.loadDouban(refresh: true)
+                    PosterRetry.shared.ask()
+                    if visible(.upcoming) { Task { await model.loadUpcoming(force: true) } }
+                    let feeds = activeDoubanFeeds
+                    if !feeds.isEmpty {
+                        async let douban: Void = model.loadDouban(feeds, refresh: true)
                         await model.load(refresh: true)
                         await douban
                     } else { await model.load(refresh: true) }
@@ -374,15 +477,18 @@ struct DiscoverView: View {
             .ignoresSafeArea(edges: heroShown ? .top : [])
             #endif
         }
-        .modifier(DiscoverHeroTheme(state: heroState, hero: heroShown, systemScheme: systemScheme))
+        .modifier(DiscoverHeroTheme(state: heroState, hero: heroShown && usesPosterTint, systemScheme: systemScheme))
         .navigationTitle("")
+        .onChange(of: seriesRegion) { _, region in
+            Task { await seriesCalendars.load(region) }
+        }
         #if !os(macOS)
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
         #if os(tvOS)
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #else
-        .toolbarColorScheme(heroShown ? (heroState.paint?.isDark == false ? .light : .dark) : (systemScheme == .light ? .light : .dark), for: .navigationBar)
+        .barsColorScheme(heroShown && usesPosterTint ? (heroState.paint?.isDark == false ? .light : .dark) : (systemScheme == .light ? .light : .dark))
         #endif
         #endif
         #if os(tvOS)
@@ -438,24 +544,32 @@ struct DiscoverView: View {
         .ignoresSafeArea(edges: heroShown ? .top : [])
         #endif
         #if os(macOS)
-        .heroUnderToolbar(heroShown && !pastHero, scheme: heroState.paint?.isDark == false ? .light : .dark)
+        .heroUnderToolbar(heroShown && !pastHero, scheme: usesPosterTint ? (heroState.paint?.isDark == false ? .light : .dark) : systemScheme)
         #endif
         .onAppear { onScreen = true }
-        .onDisappear { onScreen = false }
+        .onDisappear {
+            onScreen = false
+            // Not for a page opened from here: coming back finds the place it was left at.
+            if store.section != .discover { held = [] }
+        }
+        .onChange(of: store.followedTitles.titles.isEmpty) { _, empty in if !empty, onScreen { held.insert(.favorites) } }
+        .onChange(of: store.followedShows.shows.isEmpty) { _, empty in if !empty, onScreen { held.insert(.following) } }
         #if DEBUG && !os(macOS)
         .onAppear { QAFramePacing.startIfAsked() }
         #endif
-        .task { await model.load() }
+        .task { await model.load(first: feedsInOrder) }
         .task(id: featured) { await adopt(featured) }
         // Back in the app after a while: lists that have aged are asked for again, in the background.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active, onScreen else { return }
             Task {
                 await model.load(freshFor: DiscoverModel.foregroundFreshFor)
-                if doubanShown { await model.loadDouban(freshFor: DiscoverModel.foregroundFreshFor) }
+                await model.loadDouban(activeDoubanFeeds, freshFor: DiscoverModel.foregroundFreshFor)
+                if visible(.upcoming) { await model.loadUpcoming(freshFor: DiscoverModel.foregroundFreshFor) }
             }
         }
-        .task(id: doubanShown) { if doubanShown { await model.loadDouban() } }
+        .task(id: visible(.upcoming)) { if visible(.upcoming) { await model.loadUpcoming() } }
+        .task(id: activeDoubanFeeds) { await model.loadDouban(activeDoubanFeeds) }
         #if DEBUG
         // `-qaPage douban-list:<movie_hot_gaia|tv_hot|show_hot>` opens that list's See All once it has loaded.
         .task(id: model.douban.count) {
@@ -473,10 +587,29 @@ struct DiscoverView: View {
         #endif
         .sheet(isPresented: $editing) {
             NavigationStack {
-                DiscoverLayoutEditor(order: $sectionOrder, shown: shown)
+                DiscoverLayoutEditor(order: $sectionOrder, shown: shown, doubanFeedShown: doubanFeedShown)
                     .navigationTitle(L10n.text("Edit Layout"))
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { editing = false } } }
             }.preferredColorScheme(.dark).discoverSheetSize(width: 420, height: 620)
+        }
+    }
+
+    /// The lists in the order the page shows them; those of hidden shelves are left to the end.
+    private var feedsInOrder: [TMDBCatalog.Feed] {
+        DiscoverSection.ordered(sectionOrder).filter(visible).flatMap { section -> [TMDBCatalog.Feed] in
+            switch section {
+            case .hero: [.featured]
+            case .nowPlaying: [.nowPlaying]
+            case .onTheAir: [.onTheAir]
+            case .trending: [.trending]
+            case .collections: [.variety, .chinese, .television]
+            case .animation: [.animation]
+            case .networks: [.netflix, .disney, .appleTV, .hbo, .primeVideo, .paramountPlus]
+            case .genres: [.family, .animation, .kids]
+            case .rankings: [.topTelevision, .topMovies]
+            case .companies: [.warner, .universal, .paramount, .sony, .waltDisney]
+            case .following, .favorites, .airingAnime, .airingSeries, .douban, .upcoming, .people: []
+            }
         }
     }
 
@@ -495,9 +628,12 @@ struct DiscoverView: View {
     private func refreshCovers() {
         guard !refreshingCovers else { return }
         refreshingCovers = true
+        PosterRetry.shared.ask()
+        if visible(.upcoming) { Task { await model.loadUpcoming(force: true) } }
         Task {
-            if doubanShown {
-                async let douban: Void = model.loadDouban(refresh: true)
+            let feeds = activeDoubanFeeds
+            if !feeds.isEmpty {
+                async let douban: Void = model.loadDouban(feeds, refresh: true)
                 await model.load(refresh: true)
                 await douban
             } else {
@@ -529,12 +665,13 @@ struct DiscoverView: View {
                 #if os(tvOS)
                 DiscoverHeroCarousel(items: hero, state: heroState, width: width, height: words, leads: leads, tvFocus: $tvFocus).padding(.bottom, -15)
                 #else
-                DiscoverHeroCarousel(items: hero, state: heroState, width: width, height: words, leads: leads).padding(.bottom, -15)
+                DiscoverHeroCarousel(items: hero, state: heroState, width: width, height: words, leads: leads, usesPosterTint: usesPosterTint).padding(.bottom, -15)
                 #endif
             }
         case .douban: doubanShelves
-        case .following: following
-        case .favorites: favorites
+        case .upcoming: upcomingShelf
+        case .following: if !held.contains(.following) { following }
+        case .favorites: if !held.contains(.favorites) { favorites }
         case .airingAnime: airing(.anime)
         case .airingSeries: airing(.tv)
         case .nowPlaying: shelf(.nowPlaying)
@@ -623,6 +760,32 @@ struct DiscoverView: View {
         }
     }
 
+    /// What is still to come (#9110), soonest first, each under its day; its heading opens the list by month.
+    @ViewBuilder private var upcomingShelf: some View {
+        let items = DiscoverUpcoming.current(model.upcoming)
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                #if os(tvOS)
+                sectionHeading(DiscoverSection.upcoming.title)
+                DiscoverTVNativeShelf(entries: items.prefix(20).map(DiscoverUpcoming.entry), identifier: "upcoming") { index in
+                    if let index {
+                        openRoute?(Route { AnyView(DiscoverDetailView(item: items[index])) })
+                    } else {
+                        openRoute?(Route { AnyView(DiscoverUpcomingView(items: items)) })
+                    }
+                }.frame(height: DiscoverLayout.posterWidth * 1.5 + DiscoverLayout.captionHeight + 48)
+                #else
+                moreHeading(DiscoverSection.upcoming.title, identifier: "discover.more.upcoming") { DiscoverUpcomingView(items: items) }
+                DiscoverRail(arrowCenter: DiscoverLayout.posterMiddle) {
+                    LazyHStack(alignment: .top, spacing: DiscoverLayout.spacing) {
+                        ForEach(items.prefix(20), id: \.key) { DiscoverUpcomingCard(item: $0).frame(width: DiscoverLayout.posterWidth) }
+                    }.padding(.horizontal, DiscoverLayout.gutter)
+                }
+                #endif
+            }
+        }
+    }
+
     /// The movies favorited from Discover (#2782), newest first, as the shelf above opens their pages. Only once the
     /// viewer favorites something.
     @ViewBuilder private var favorites: some View {
@@ -658,7 +821,8 @@ struct DiscoverView: View {
 
     /// Today's anime or series from the one before the next to air, as a shelf; its heading opens the week.
     @ViewBuilder private func airing(_ kind: TMDBCalendar.Kind) -> some View {
-        if let week = model.calendar[kind], let today = week.today(), !today.items.isEmpty {
+        let selectedWeek = kind == .tv ? seriesCalendars.week(seriesRegion) : model.calendar[kind]
+        if let week = selectedWeek, let today = week.today(), !today.items.isEmpty {
             let next = DiscoverAiring.next(today.items)
             let source = week.source
             VStack(alignment: .leading, spacing: 0) {
@@ -804,7 +968,7 @@ struct DiscoverView: View {
             sectionHeading(L10n.text("Browse by Genre"))
             #if os(tvOS)
             DiscoverTVRow {
-                ForEach(tvGenres) { genre in
+                ForEach(genres) { genre in
                     RouteLink { DiscoverBrowseView(title: genre.title, filter: genre.filter) } label: {
                         DiscoverTVGenreCard(title: genre.title, posters: genre.posters)
                     }.panelCardButton(cornerRadius: 20).accessibilityIdentifier("discover.genre.\(genre.id)")
@@ -814,19 +978,20 @@ struct DiscoverView: View {
             DiscoverRail {
                 // Lazy, as the other rails: an eager stack laid out every card of the row each time it scrolled in.
                 LazyHStack(spacing: 13) {
-                    ForEach([TMDBCatalog.Feed.family, .animation, .kids], id: \.self) { feed in
-                        RouteLink { DiscoverBrowseView(title: feed.title, filter: .genre(feed == .family ? 10751 : feed == .kids ? 10762 : 16, type: feed == .family ? .movie : .tv)) } label: {
+                    // The same genres the TV row shows (#8447): the phone row stopped at three.
+                    ForEach(genres) { genre in
+                        RouteLink { DiscoverBrowseView(title: genre.title, filter: genre.filter) } label: {
                             HStack(spacing: 15) {
                                 ZStack {
-                                    ForEach(Array(model.items(feed).prefix(3).enumerated()).reversed(), id: \.element.key) { index, item in
-                                        PosterImage(url: item.poster).frame(width: 49, height: 73).clipShape(RoundedRectangle(cornerRadius: 6))
+                                    ForEach(Array(genre.posters.prefix(3).enumerated()).reversed(), id: \.offset) { index, url in
+                                        PosterImage(url: url).frame(width: 49, height: 73).clipShape(RoundedRectangle(cornerRadius: 6))
                                             .rotationEffect(.degrees(Double(index) * 5)).offset(x: CGFloat(index) * 9)
                                     }
                                 }.frame(width: 72, height: 80)
-                                Text(feed.title).font(.system(size: 19, weight: .semibold))
+                                Text(genre.title).font(.system(size: 19, weight: .semibold)).lineLimit(2)
                             }
                             .frame(width: 197, height: 92).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 22))
-                        }.tmdbCardButton()
+                        }.tmdbCardButton().accessibilityIdentifier("discover.genre.\(genre.id)")
                     }
                 }.padding(.horizontal, DiscoverLayout.gutter)
             }
@@ -834,9 +999,8 @@ struct DiscoverView: View {
         }
     }
 
-    #if os(tvOS)
     /// Family, animation and kids from their own feeds, then the common genres with covers from every loaded row.
-    private var tvGenres: [DiscoverTVGenre] {
+    private var genres: [DiscoverTVGenre] {
         let feeds: [(TMDBCatalog.Feed, Int, TMDBMatch.MediaType)] = [(.family, 10751, .movie), (.animation, 16, .tv), (.kids, 10762, .tv)]
         var genres = feeds.map { feed, id, type in DiscoverTVGenre(id: id, title: feed.title, filter: .genre(id, type: type), posters: model.items(feed).compactMap(\.poster)) }
         let loaded = model.pages.values.flatMap(\.items)
@@ -848,13 +1012,12 @@ struct DiscoverView: View {
         }
         return genres
     }
-    #endif
 
     private func rankings(width: CGFloat) -> some View {
         #if os(tvOS)
         DiscoverTVRow {
             ForEach([TMDBCatalog.Feed.topTelevision, .topMovies], id: \.self) { feed in
-                RouteLink { DiscoverListView(feed: feed, initial: model.pages[feed]) } label: {
+                RouteLink { DiscoverListView(feed: feed, initial: model.page(feed)) } label: {
                     DiscoverTVRankingCard(title: feed.title, items: Array(model.items(feed).filter { $0.poster != nil }.prefix(18)))
                 }.panelCardButton(cornerRadius: 28).accessibilityIdentifier("discover.ranking.\(feed.rawValue)")
             }
@@ -863,7 +1026,7 @@ struct DiscoverView: View {
         DiscoverRail {
             LazyHStack(spacing: 13) {
                 ForEach([TMDBCatalog.Feed.topTelevision, .topMovies], id: \.self) { feed in
-                    RouteLink { DiscoverListView(feed: feed, initial: model.pages[feed]) } label: {
+                    RouteLink { DiscoverListView(feed: feed, initial: model.page(feed)) } label: {
                         DiscoverRankingCard(feed: feed, items: Array(model.items(feed).prefix(15)), width: min(width - 33, 520))
                     }.tmdbCardButton()
                 }
@@ -875,7 +1038,7 @@ struct DiscoverView: View {
     /// Douban's hot lists, captioned with Douban's score. A title opens as the TMDB one it matches.
     private var doubanShelves: some View {
         VStack(alignment: .leading, spacing: 30) {
-            ForEach(DoubanCatalog.Feed.allCases, id: \.self) { feed in
+            ForEach(activeDoubanFeeds, id: \.self) { feed in
                 let items = model.douban[feed] ?? []
                 if !items.isEmpty {
                     VStack(alignment: .leading, spacing: 0) {
@@ -922,7 +1085,7 @@ struct DiscoverView: View {
                 #if os(tvOS)
                 sectionHeading(feed.title)
                 #else
-                RouteLink { DiscoverListView(feed: feed, initial: model.pages[feed]) } label: {
+                RouteLink { DiscoverListView(feed: feed, initial: model.page(feed)) } label: {
                     HStack {
                         Text(feed.title).font(.system(size: DiscoverLayout.heading, weight: .semibold))
                         Spacer()
@@ -933,7 +1096,7 @@ struct DiscoverView: View {
                 .accessibilityIdentifier("discover.more.\(feed.rawValue)")
                 #endif
                 #if os(tvOS)
-                DiscoverTVShelf(feed: feed, items: items, initial: model.pages[feed], landscape: landscape)
+                DiscoverTVShelf(feed: feed, items: items, initial: model.page(feed), landscape: landscape)
                 #else
                 DiscoverRail(arrowCenter: landscape ? DiscoverLayout.landscapeMiddle : DiscoverLayout.posterMiddle) {
                     LazyHStack(alignment: .top, spacing: DiscoverLayout.spacing) {
@@ -984,16 +1147,63 @@ struct DiscoverView: View {
 /// Interaction state is read only by the hero and its background. A scroll offset or page
 /// change must not re-evaluate all of the poster rails and their navigation destinations.
 @MainActor @Observable private final class DiscoverHeroState {
-    var id: String?
+    var id: String? {
+        didSet {
+            // A jump past the covers at hand (a page dot): the last title's stays until the new one is painted.
+            guard id != oldValue, paints[id ?? firstKey ?? ""] == nil else { return }
+            if let last = paints[oldValue ?? firstKey ?? ""] { standIn = last }
+        }
+    }
     var scrollY: CGFloat = 0
     var details: [String: TMDBMatch.Details] = [:]
-    var paints: [String: DiscoverPaint] = [:]
+    /// Hero trailer audio mute state (#6914): muted by default until the viewer unmutes.
+    var trailerMuted = true
+    var trailerPlaying = false
+    /// The covers of the title on show and its neighbours (`near`); the others' files wait on disk.
+    private(set) var paints: [String: DiscoverPaint] = [:]
+    private var standIn: DiscoverPaint?
     var firstKey: String?
+    /// What the covers at hand were loaded for: another list, a refresh or another shape loads them all again.
+    @ObservationIgnored var loadedFor: AnyHashable?
+    /// Titles whose details and file were asked for since.
+    @ObservationIgnored var fetched: Set<String> = []
+    /// Titles whose cover was painted since.
+    @ObservationIgnored var painted: Set<String> = []
+
+    /// How many titles to each side keep a painted cover. The Mac moves one at a time; a swipe or the remote can run
+    /// through a few before the next covers are in.
+    #if os(macOS)
+    static let reach = 1
+    #else
+    static let reach = 2
+    #endif
+    /// The title on show, then its neighbours, nearest first; the ends meet, as the Mac's arrows do.
+    static func near(_ index: Int, of count: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        var seen = Set<Int>()
+        return ([0] + (1...reach).flatMap { [$0, -$0] }).map { ((index + $0) % count + count) % count }.filter { seen.insert($0).inserted }
+    }
+
+    func keep(_ paint: DiscoverPaint?, for key: String) {
+        if let paint {
+            paints[key] = paint
+            if failed.contains(key) { failed.remove(key) }
+            if key == id ?? firstKey, standIn != nil { standIn = nil }
+        } else if paints[key] == nil { failed.insert(key) }
+    }
+    /// Lets go of every cover but these titles'.
+    func trim(to keys: Set<String>) {
+        let gone = paints.keys.filter { !keys.contains($0) }
+        guard !gone.isEmpty else { return }
+        var kept = paints
+        for key in gone { kept[key] = nil }
+        paints = kept
+    }
     /// The hero is wider than tall, as its background last loaded the covers.
     @ObservationIgnored var wide = false
     var pageProgress: CGFloat = 0
     var dragging = false
-    var paint: DiscoverPaint? { paints[id ?? firstKey ?? ""] ?? paints[firstKey ?? ""] }
+    var paint: DiscoverPaint? { paints[id ?? firstKey ?? ""] ?? standIn ?? paints[firstKey ?? ""] }
     var trailer: TMDBMatch.Trailer? { details[id ?? firstKey ?? ""]?.trailer }
     /// Titles whose cover could not be loaded.
     var failed: Set<String> = []
@@ -1024,12 +1234,14 @@ private struct DiscoverHeroTheme: ViewModifier {
 
 private struct DiscoverHeroBackground: View {
     /// A refreshed list can keep its first title while replacing later titles or their artwork.
-    private struct CoverRequest: Equatable {
+    private struct CoverRequest: Hashable {
         let items: [TMDBCatalog.Item]
         let refresh: Int
         /// The hero turned wide or upright (an iPad window resized, a phone turned): the other picture fits it.
         let wide: Bool
     }
+    /// The covers wanted now: those around the title on show.
+    private struct Window: Hashable { let covers: CoverRequest, id: String? }
 
     /// Whether the hero plays its trailer by itself (#6905).
     @StoredSetting("discover.autoplayTrailers") private var autoplaysTrailers = true
@@ -1040,30 +1252,29 @@ private struct DiscoverHeroBackground: View {
     let height: CGFloat
     let leads: Bool
     let active: Bool
+    let usesPosterTint: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Group {
             if state.dragging, !items.isEmpty {
-                let position = min(max(state.pageProgress, 0), CGFloat(items.count - 1))
-                let first = Int(position.rounded(.down))
-                let next = min(first + 1, items.count - 1)
-                let mix = position - CGFloat(first)
+                let (first, next, mix) = HeroLoop.blend(at: Double(state.pageProgress), count: items.count)
                 ZStack {
                     DiscoverBackdrop(paint: state.paints[items[first].key] ?? state.paint, width: width, heroHeight: height, scrollY: state.scrollY,
-                                     trailer: nil, playsTrailer: false, fitsWidth: height > width, shadesLeading: leads)
+                                     trailer: nil, playsTrailer: false, usesPosterTint: usesPosterTint, fitsWidth: height > width, shadesLeading: leads)
                     // Faded as one picture: an opacity on the backdrop's layers one by one (its colour, the cover, the foot's
                     // fade) let the next colour through the cover's foot three times over and through the page under it once,
                     // a seam at the hero's foot while swiping (#6577).
                     DiscoverBackdrop(paint: state.paints[items[next].key] ?? state.paint, width: width, heroHeight: height, scrollY: state.scrollY,
-                                     trailer: nil, playsTrailer: false, fitsWidth: height > width, shadesLeading: leads).compositingGroup().opacity(mix)
+                                     trailer: nil, playsTrailer: false, usesPosterTint: usesPosterTint, fitsWidth: height > width, shadesLeading: leads).compositingGroup().opacity(mix)
                 }
             } else {
                 DiscoverBackdrop(paint: state.paint, width: width, heroHeight: height, scrollY: state.scrollY,
                                  trailer: state.trailer, playsTrailer: autoplaysTrailers && active && state.scrollY < height * 0.35,
-                                 heroCover: true, coverFailed: state.coverFailed,
+                                 usesPosterTint: usesPosterTint, heroCover: true, coverFailed: state.coverFailed,
                                  // The portrait hero (a phone held upright) shows the whole cover from its top, as Watch Now
                                  // and a title's page do, not zoomed in by a fifth, which cut off its top and sides.
-                                 fitsWidth: height > width, shadesLeading: leads)
+                                 fitsWidth: height > width, shadesLeading: leads,
+                                 trailerMuted: state.trailerMuted, trailerReadyChanged: { state.trailerPlaying = $0 })
                 #if os(tvOS)
                     .id(state.id ?? items.first?.key)
                     .transition(.opacity)
@@ -1071,25 +1282,36 @@ private struct DiscoverHeroBackground: View {
                 #endif
             }
         }
-            .task(id: CoverRequest(items: items, refresh: refresh, wide: width > height)) {
+            .task(id: Window(covers: CoverRequest(items: items, refresh: refresh, wide: width > height), id: state.id)) {
                 let wide = width > height
                 state.wide = wide
-                state.firstKey = items.first?.key
-                // A small bounded warm-up runs outside the main actor. Cache logos and processed
-                // covers before a swipe so the drag itself performs no image decode or network work.
-                await withTaskGroup(of: (String, TMDBMatch.Details?, DiscoverPaint?).self) { group in
-                    var remaining = items.makeIterator()
-                    func enqueue(_ item: TMDBCatalog.Item) {
+                if state.firstKey != items.first?.key { state.firstKey = items.first?.key }
+                let covers = AnyHashable(CoverRequest(items: items, refresh: refresh, wide: wide))
+                if state.loadedFor != covers { state.loadedFor = covers; state.fetched = []; state.painted = [] }
+                let near = DiscoverHeroState.near(items.firstIndex { $0.key == state.id } ?? 0, of: items.count).map { items[$0] }
+                let nearKeys = Set(near.map(\.key))
+                state.trim(to: nearKeys)
+                state.painted.formIntersection(nearKeys)
+                // A small bounded warm-up runs outside the main actor. Cache logos and processed covers before a swipe so
+                // the drag itself performs no image decode or network work: the title on show and its neighbours are
+                // painted, the rest only fetched, their pixels being a few MB each.
+                let wanted = near.filter { !state.painted.contains($0.key) }.map { ($0, true) }
+                    + items.filter { !nearKeys.contains($0.key) && !state.fetched.contains($0.key) }.map { ($0, false) }
+                await withTaskGroup(of: (String, TMDBMatch.Details?, DiscoverPaint?, Bool).self) { group in
+                    var remaining = wanted.makeIterator()
+                    func enqueue(_ next: (TMDBCatalog.Item, Bool)) {
+                        let (item, paints) = next
                         group.addTask {
-                            let (details, paint) = await Self.warm(item, wide: wide)
-                            return (item.key, details, paint)
+                            let (details, paint) = await Self.warm(item, wide: wide, paints: paints)
+                            return (item.key, details, paint, paints)
                         }
                     }
                     for _ in 0..<2 { if let item = remaining.next() { enqueue(item) } }
-                    for await (key, details, paint) in group {
+                    for await (key, details, paint, painted) in group {
                         guard !Task.isCancelled else { group.cancelAll(); break }
-                        if let details { state.details[key] = details }
-                        if let paint { state.paints[key] = paint } else { state.failed.insert(key) }
+                        if let details, state.details[key] != details { state.details[key] = details }
+                        state.fetched.insert(key)
+                        if painted { state.painted.insert(key); state.keep(paint, for: key) }
                         if let item = remaining.next() { enqueue(item) }
                     }
                 }
@@ -1101,7 +1323,8 @@ extension DiscoverHeroBackground {
     /// One title's details and painted cover, as the hero shows them: each platform's choice of picture.
     /// The details are kept on disk (a day before they are asked for again, three at most), so the next launch shows the
     /// title's logo and picture at once.
-    nonisolated static func warm(_ item: TMDBCatalog.Item, wide: Bool) async -> (TMDBMatch.Details?, DiscoverPaint?) {
+    /// Without `paints` the cover's file is only put on disk.
+    nonisolated static func warm(_ item: TMDBCatalog.Item, wide: Bool, paints: Bool = true) async -> (TMDBMatch.Details?, DiscoverPaint?) {
         let key = AnswerCache.discoverKey("details.\(item.key)")
         let kept = AnswerCache.shared.kept(TMDBMatch.Details.self, for: key)
         var details = kept.flatMap { $0.age() < 86400 && $0.age() >= 0 ? $0.value : nil }
@@ -1130,6 +1353,10 @@ extension DiscoverHeroBackground {
         var paint: DiscoverPaint?
         for url in candidates.compactMap({ $0 }) {
             guard seen.insert(url).inserted else { continue }
+            guard paints else {
+                if await DiscoverPainter.fetch(url) { break }
+                continue
+            }
             paint = await DiscoverPainter.shared.paint(url)
             if paint != nil { break }
         }
@@ -1143,7 +1370,13 @@ private struct DiscoverHeroCarousel: View {
     let width: CGFloat
     let height: CGFloat
     let leads: Bool
-    #if os(macOS)
+    #if !os(tvOS)
+    var usesPosterTint = true
+    @Environment(\.colorScheme) private var scheme
+    #endif
+    #if os(iOS)
+    @State private var cover = CoverZoom()
+    #elseif os(macOS)
     @State private var hovering = false
     @Environment(\.openRoute) private var openRoute
     #endif
@@ -1157,8 +1390,10 @@ private struct DiscoverHeroCarousel: View {
             DiscoverTVHeroPager(items: items, details: state.details, selection: Binding(get: { selectedID }, set: { state.id = $0 }), focus: tvFocus)
                 .frame(width: width, height: height)
             #elseif os(iOS)
-            DiscoverNativeHeroPager(items: items, details: state.details, dark: state.paint?.isDark ?? true, leads: leads, selection: Binding(get: { selectedID }, set: { state.id = $0 }),
-                                    progress: { state.pageProgress = $0 }, dragging: { state.dragging = $0 })
+            DiscoverNativeHeroPager(items: items, details: state.details, dark: usesPosterTint ? (state.paint?.isDark ?? true) : (scheme == .dark), leads: leads, selection: Binding(get: { selectedID }, set: { state.id = $0 }),
+                                    progress: { state.pageProgress = $0 }, dragging: { state.dragging = $0 }, cover: cover)
+                // The whole banner: its picture is the page's backdrop, so there is no cover of its own to mark.
+                .zoomCover(cornerRadius: 0).environment(\.coverZoom, cover)
             #elseif os(macOS)
             // One title at a time: in the split view's detail a horizontal scroll view takes the sidebar's width as
             // a content inset, which shifted every page. The arrows and the dots move between titles.
@@ -1225,7 +1460,29 @@ private struct DiscoverHeroCarousel: View {
                 }
             }.padding(.bottom, 0)
             #endif
+            #if !os(tvOS)
+            if state.trailerPlaying {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button {
+                        state.trailerMuted.toggle()
+                    } label: {
+                        Image(systemName: state.trailerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .glassSurface(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(L10n.text(state.trailerMuted ? "Unmute" : "Mute"))
+                    .accessibilityIdentifier("discover.hero.mute")
+                    .transition(.opacity)
+                }
+                .padding(.horizontal, DiscoverLayout.gutter)
+                .padding(.bottom, 10)
+            }
+            #endif
         }
+        .animation(.easeOut(duration: 0.3), value: state.trailerPlaying)
         .frame(height: height)
         // On tvOS who watched the title on show follows its scores (DiscoverTVHeroPager); elsewhere the faces are a
         // toolbar item (DiscoverView.heroAudience).
@@ -1257,6 +1514,7 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
     @Binding var selection: String?
     let progress: (CGFloat) -> Void
     let dragging: (Bool) -> Void
+    let cover: CoverZoom
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UICollectionView {
@@ -1264,7 +1522,7 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
         layout.scrollDirection = .horizontal
         layout.minimumLineSpacing = 0; layout.minimumInteritemSpacing = 0
         let view = HeroPagerCollectionView(frame: .zero, collectionViewLayout: layout)
-        view.page = { [weak coordinator = context.coordinator] in coordinator?.selectedIndex ?? 0 }
+        view.page = { [weak coordinator = context.coordinator] in coordinator?.selectedPage ?? 0 }
         view.settle = { [weak coordinator = context.coordinator] in coordinator?.settle($0) }
         view.backgroundColor = .clear; view.isPagingEnabled = true
         view.isDirectionalLockEnabled = true; view.decelerationRate = .fast
@@ -1281,9 +1539,10 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
         guard !view.isDragging, !view.isDecelerating else { return }
         if context.coordinator.needsReload { context.coordinator.needsReload = false; view.reloadData() }
         if let selection, let index = items.firstIndex(where: { $0.key == selection }), view.bounds.width > 0 {
-            let target = CGFloat(index) * view.bounds.width
+            let page = index + HeroLoop.lead(items.count)
+            let target = CGFloat(page) * view.bounds.width
             if abs(view.contentOffset.x - target) > 1 {
-                context.coordinator.heading = index
+                context.coordinator.heading = page
                 context.coordinator.moving = true
                 dragging(true)
                 view.setContentOffset(CGPoint(x: target, y: 0), animated: context.transaction.animation != nil)
@@ -1300,38 +1559,58 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
         var heading: Int?
         init(_ parent: DiscoverNativeHeroPager) { self.parent = parent }
         var selectedIndex: Int { parent.selection.flatMap { key in parent.items.firstIndex { $0.key == key } } ?? 0 }
-        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { parent.items.count }
+        /// The pager's page for it, past the copy of the last title (`HeroLoop`).
+        var selectedPage: Int { selectedIndex + HeroLoop.lead(parent.items.count) }
+        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { HeroLoop.pages(parent.items.count) }
         func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize { collectionView.bounds.size }
         func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "hero", for: indexPath)
-            let item = parent.items[indexPath.item]
+            let count = parent.items.count
+            let item = parent.items[HeroLoop.title(at: indexPath.item - HeroLoop.lead(count), count: count)]
             let details = parent.details[item.key]
             let open = parent.openRoute
-            let dark = parent.dark, leads = parent.leads
+            let dark = parent.dark, leads = parent.leads, cover = parent.cover
             cell.backgroundColor = .clear
             cell.contentConfiguration = UIHostingConfiguration {
-                Button { open?(Route { AnyView(DiscoverDetailView(item: item)) }) } label: {
+                Button { open?(Route(cover: cover) { AnyView(DiscoverDetailView(item: item)) }) } label: {
                     DiscoverHero(item: item, details: details, leads: leads).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }.buttonStyle(.plain).foregroundStyle(dark ? Color.white : Color.black)
                     .accessibilityIdentifier("discover.hero.\(item.key)")
             }.margins(.all, 0)
             return cell
         }
-        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { moving = true; heading = nil; parent.dragging(true) }
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            moving = true; heading = nil
+            // Caught before it came to rest on a copy: on from the page itself.
+            leaveCopy(scrollView)
+            parent.dragging(true)
+        }
         func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
             guard scrollView.bounds.width > 0 else { return }
             heading = Int((targetContentOffset.pointee.x / scrollView.bounds.width).rounded())
         }
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard scrollView.bounds.width > 0 else { return }
-            parent.progress(scrollView.contentOffset.x / scrollView.bounds.width)
+            parent.progress(scrollView.contentOffset.x / scrollView.bounds.width - CGFloat(HeroLoop.lead(parent.items.count)))
         }
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { finish(scrollView) }
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { finish(scrollView) }
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) { if !decelerate { finish(scrollView) } }
+        /// From the copy of a title at an end to the same title's page, as far along as it was.
+        private func leaveCopy(_ scrollView: UIScrollView) {
+            let count = parent.items.count, width = scrollView.bounds.width
+            guard count > 1, width > 0 else { return }
+            let place = Int((scrollView.contentOffset.x / width).rounded()) - HeroLoop.lead(count)
+            let title = HeroLoop.title(at: place, count: count)
+            guard title != place else { return }
+            scrollView.contentOffset.x += CGFloat(title - place) * width
+            scrollView.layoutIfNeeded()
+        }
         func finish(_ scrollView: UIScrollView) {
             guard scrollView.bounds.width > 0, !parent.items.isEmpty else { parent.dragging(false); return }
-            let index = min(max(Int((scrollView.contentOffset.x / scrollView.bounds.width).rounded()), 0), parent.items.count - 1)
+            leaveCopy(scrollView)
+            let page = Int((scrollView.contentOffset.x / scrollView.bounds.width).rounded())
+            let index = min(max(page - HeroLoop.lead(parent.items.count), 0), parent.items.count - 1)
             moving = false; heading = nil
             parent.selection = parent.items[index].key
             parent.dragging(false)
@@ -1345,7 +1624,7 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
             guard view.bounds.width > 0, !parent.items.isEmpty, !view.isTracking else { return }
             let page = view.contentOffset.x / view.bounds.width
             guard moving || view.isDecelerating || abs(page - page.rounded()) > 0.001 else { return }
-            let index = min(max(heading ?? Int(page.rounded()), 0), parent.items.count - 1)
+            let index = min(max(heading ?? Int(page.rounded()), 0), HeroLoop.pages(parent.items.count) - 1)
             let x = CGFloat(index) * view.bounds.width
             // Setting the offset without animation also stops a deceleration that is still running.
             view.setContentOffset(CGPoint(x: x, y: 0), animated: false)
@@ -1404,13 +1683,13 @@ private struct DiscoverPageControl: UIViewRepresentable {
 
 struct DiscoverCanvas: View {
     let poster: URL?
-    @State private var paint: DiscoverPaint?
+    @State private var paint: DiscoverTint?
     var body: some View {
         (paint?.color ?? Color(white: 0.06))
             .overlay(.black.opacity(0.4)).discoverFullBleed()
             .task(id: poster) {
                 guard let poster else { return }
-                let value = await DiscoverPainter.shared.paint(poster)
+                let value = await DiscoverPainter.shared.tint(poster)
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeInOut(duration: 0.4)) { paint = value }
             }
@@ -1522,18 +1801,44 @@ private struct DiscoverHeroLogo: View {
     let logo: URL?
     var leads = false
     @State private var failed = false
+    @State private var aspect: CGFloat?
     var body: some View {
         Group {
             if leads {
                 HeroLeadingLogo(name: item.displayName, logo: logo)
             } else if let logo, !failed {
-                TMDBArtwork(url: logo, maxPixels: 1000, fill: false, onFailure: { failed = true })
+                TMDBArtwork(url: logo, maxPixels: 1000, fill: false, aspect: $aspect, onFailure: { failed = true })
                     .accessibilityLabel(item.name)
+                    .overlay(alignment: .bottom) {
+                        if aspect == nil, TMDBArtwork.cached(logo) == nil {
+                            HeroTitleWait(name: item.displayName, weight: .semibold, centred: true)
+                        }
+                    }
             } else {
                 Text(item.displayName).font(.system(size: 40, weight: .semibold))
                     .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.6)
             }
         }
+    }
+}
+
+/// The title in words while its logo is on its way (#10127): on a slow connection the poster had no name for many seconds.
+/// Most logos arrive at once, so the words wait a moment rather than flash by; the logo then fades in as they fade out.
+private struct HeroTitleWait: View {
+    let name: String
+    let weight: Font.Weight
+    let centred: Bool
+    @State private var shown = false
+    var body: some View {
+        Text(name).font(.system(size: 40, weight: weight))
+            .multilineTextAlignment(centred ? .center : .leading).lineLimit(2).minimumScaleFactor(0.6)
+            .opacity(shown ? 1 : 0)
+            .transition(.opacity)
+            .accessibilityHidden(true)
+            .task {
+                try? await Task.sleep(for: .milliseconds(500))
+                if !Task.isCancelled { withAnimation(.easeOut(duration: 0.25)) { shown = true } }
+            }
     }
 }
 
@@ -1554,6 +1859,9 @@ struct HeroLeadingLogo: View {
             TMDBArtwork(url: logo, maxPixels: 1000, fill: false, aspect: $aspect, onFailure: { failed = true })
                 .frame(width: width, height: width / shape)
                 .opacity(known == nil ? 0 : 1)
+                .overlay(alignment: .bottomLeading) {
+                    if known == nil { HeroTitleWait(name: name, weight: .bold, centred: false).frame(width: box.width, alignment: .leading) }
+                }
                 .accessibilityLabel(name)
         } else {
             Text(name).font(.system(size: 40, weight: .bold)).multilineTextAlignment(.leading).lineLimit(2).minimumScaleFactor(0.6)
@@ -1651,7 +1959,7 @@ struct DiscoverTile: View {
 private struct DiscoverCollection: View {
     let feed: TMDBCatalog.Feed
     let items: [TMDBCatalog.Item]
-    @State private var paint: DiscoverPaint?
+    @State private var paint: DiscoverTint?
     var body: some View {
         GeometryReader { proxy in
             let scale = proxy.size.width / 450
@@ -1689,9 +1997,16 @@ private struct DiscoverCollection: View {
             .overlay { RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
         }.aspectRatio(1, contentMode: .fit)
         .task(id: items.first?.poster) {
-            if let url = items.first?.poster { paint = await DiscoverPainter.shared.paint(url) }
+            if let url = items.first?.poster { paint = await DiscoverPainter.shared.tint(url) }
         }
     }
+}
+
+struct DiscoverTVGenre: Identifiable {
+    let id: Int
+    let title: String
+    let filter: TMDBCatalog.Filter
+    let posters: [URL]
 }
 
 #if os(tvOS)
@@ -1701,7 +2016,7 @@ private struct DiscoverCollection: View {
 private struct DiscoverTVCollection: View {
     let feed: TMDBCatalog.Feed
     let items: [TMDBCatalog.Item]
-    @State private var paint: DiscoverPaint?
+    @State private var paint: DiscoverTint?
     private var tint: Color { paint?.color ?? Color(white: 0.14) }
     private var cover: URL? { items.first?.backdrop ?? items.first?.poster }
     var body: some View {
@@ -1727,7 +2042,7 @@ private struct DiscoverTVCollection: View {
         .overlay { RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.white.opacity(0.1), lineWidth: 1) }
         .focusSection()
         .task(id: cover) {
-            if let cover { paint = await DiscoverPainter.shared.paint(cover) }
+            if let cover { paint = await DiscoverPainter.shared.tint(cover) }
         }
     }
 
@@ -1803,6 +2118,8 @@ struct DiscoverTVGrid<Chips: View, Footer: View>: View {
     let identifier: String
     /// Shows the score under the title, as the lists' pages do (#467).
     var showsRating = false
+    /// The line under a title, when it isn't the date or year (Coming Soon's day and kind).
+    var caption: ((TMDBCatalog.Item) -> String)?
     let reachedEnd: () async -> Void
     @ViewBuilder let chips: () -> Chips
     @ViewBuilder let footer: () -> Footer
@@ -1833,12 +2150,12 @@ struct DiscoverTVGrid<Chips: View, Footer: View>: View {
     }
 
     private func tile(_ item: TMDBCatalog.Item) -> some View {
-        let caption = item.date ?? item.year.map(String.init) ?? " "
+        let line = caption?(item) ?? item.date ?? item.year.map(String.init) ?? " "
         return VStack(spacing: 5) {
             PosterImage(url: item.poster).frame(width: 224, height: 336)
             VStack(spacing: 0) {
                 Text(item.displayName).font(.system(size: 29))
-                Text(caption).font(.system(size: 23, weight: .medium)).foregroundStyle(.white.opacity(0.5))
+                Text(line).font(.system(size: 23, weight: .medium)).foregroundStyle(.white.opacity(0.5))
                 if showsRating {
                     CatalogRatings(item: item, size: 21, compact: true).frame(height: 28)
                 }
@@ -1912,13 +2229,6 @@ private struct DiscoverTVStudioCard: View {
         }
         .frame(width: 316, height: 136).clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous)).foregroundStyle(.white)
     }
-}
-
-struct DiscoverTVGenre: Identifiable {
-    let id: Int
-    let title: String
-    let filter: TMDBCatalog.Filter
-    let posters: [URL]
 }
 
 /// A genre: a small fan of its covers beside its name.
@@ -2089,12 +2399,20 @@ private struct DiscoverListView: View {
         }
         .background { DiscoverCanvas(poster: items.first?.poster) }
         .foregroundStyle(.white).preferredColorScheme(.dark)
+        #if os(macOS)
+        // `preferredColorScheme` doesn't reach the page in a light window, as the Calendar page found (#9904):
+        // without this the toolbar title stayed black on the dark canvas after darkToolbarTitle() (#10230).
+        .environment(\.colorScheme, .dark)
+        #endif
         .navigationTitle(feed.title)
+        #if os(macOS)
+        .darkToolbarTitle()
+        #endif
         #if os(iOS)
         // This page is painted dark whatever the system setting. Without a dark toolbar scheme the title and
         // back button use the system's light-mode ink, invisible against the dark canvas (#7392), as on the
         // Douban list page.
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #endif
         .toolbar { ToolbarItem(placement: .primaryAction) { DiscoverGridSizeMenu(size: $gridSize) } }
         .task {
@@ -2139,6 +2457,7 @@ private extension TMDBCatalog.Feed {
         case .appleTV: "Apple TV+"
         case .hbo: "HBO"
         case .primeVideo: "Prime Video"
+        case .paramountPlus: "Paramount+"
         case .warner: "Warner Bros."
         case .universal: "Universal"
         case .paramount: "Paramount"
@@ -2161,7 +2480,7 @@ private extension TMDBCatalog.Feed {
 #endif
 
 enum DiscoverSection: String, CaseIterable, Identifiable {
-    case hero, following, favorites, airingAnime, airingSeries, douban, nowPlaying, onTheAir, trending, collections, animation, people, networks, genres, rankings, companies
+    case hero, following, favorites, airingAnime, airingSeries, douban, nowPlaying, onTheAir, upcoming, trending, collections, animation, people, networks, genres, rankings, companies
     var id: String { rawValue }
     /// The shelves in the saved order (comma-separated), Featured Titles first: it is the top of the page (#3663).
     static func ordered(_ saved: String) -> [DiscoverSection] {
@@ -2178,6 +2497,7 @@ enum DiscoverSection: String, CaseIterable, Identifiable {
         case .douban: L10n.text("Douban Hot Lists")
         case .nowPlaying: L10n.text("In Theaters")
         case .onTheAir: L10n.text("On the Air")
+        case .upcoming: L10n.text("Coming Soon")
         case .trending: L10n.text("Trending This Week")
         case .collections: L10n.text("Featured Collections")
         case .animation: L10n.text("Popular Animation")
@@ -2223,7 +2543,7 @@ extension TMDBMatch.Candidate {
 
 private extension TMDBCatalog.Feed {
     var brandFilter: TMDBCatalog.Filter {
-        let mapping: [Self: (Int, TMDBMatch.MediaType)] = [.netflix: (213, .tv), .disney: (2739, .tv), .appleTV: (2552, .tv), .hbo: (49, .tv), .primeVideo: (1024, .tv), .warner: (174, .movie), .universal: (33, .movie), .paramount: (4, .movie), .sony: (34, .movie), .waltDisney: (2, .movie)]
+        let mapping: [Self: (Int, TMDBMatch.MediaType)] = [.netflix: (213, .tv), .disney: (2739, .tv), .appleTV: (2552, .tv), .hbo: (49, .tv), .primeVideo: (1024, .tv), .paramountPlus: (4330, .tv), .warner: (174, .movie), .universal: (33, .movie), .paramount: (4, .movie), .sony: (34, .movie), .waltDisney: (2, .movie)]
         let value = mapping[self]!
         return .studio(value.0, type: value.1)
     }
@@ -2305,6 +2625,17 @@ struct DiscoverGridSizeMenu: View {
 // MARK: Douban
 
 extension DoubanCatalog.Feed {
+    static func visible(master: Bool, movies: Bool, series: Bool, variety: Bool) -> [DoubanCatalog.Feed] {
+        guard master else { return [] }
+        return allCases.filter { feed in
+            switch feed {
+            case .movies: movies
+            case .television: series
+            case .variety: variety
+            }
+        }
+    }
+
     var title: String {
         switch self {
         case .movies: L10n.text("Douban Hot Movies")
@@ -2388,6 +2719,12 @@ private struct DoubanListView: View {
     @State private var loading = false
     @State private var failed = false
     @State private var ended = false
+    // Each list starts in Douban's original order. The sorted view never changes the server's paging cursor.
+    @State private var sortsByRating = false
+    @State private var changedSort = false
+    private var displayedItems: [DoubanCatalog.Item] {
+        sortsByRating ? DoubanCatalog.ratingOrdered(items) : items
+    }
     init(feed: DoubanCatalog.Feed, initial: [DoubanCatalog.Item]) {
         self.feed = feed
         _items = State(initialValue: initial)
@@ -2397,10 +2734,24 @@ private struct DoubanListView: View {
             #if os(tvOS)
             Text(feed.title).font(.system(size: 52, weight: .semibold)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
                 .frame(maxWidth: .infinity).padding(.top, 60)
+            HStack(spacing: 20) {
+                sortMenu
+                if sortsByRating { sortedCount }
+            }
+            .padding(.top, 30).focusSection()
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(DiscoverLayout.posterWidth), spacing: 55, alignment: .top), count: 6), spacing: 66) {
                 cells
             }.padding(.top, 54)
             #else
+            if sortsByRating {
+                HStack {
+                    Text(L10n.text("Rating ↓"))
+                    Spacer()
+                    sortedCount
+                }
+                .font(.subheadline)
+                .padding(.horizontal, DiscoverLayout.gutter).padding(.top, 6)
+            }
             LazyVGrid(columns: gridSize.columns, alignment: .leading, spacing: gridSize.rowSpacing) {
                 cells
             }.padding(DiscoverLayout.gutter)
@@ -2409,6 +2760,11 @@ private struct DoubanListView: View {
                 Button(L10n.text("Try Again")) { Task { await loadMore() } }.padding()
             } else if loading {
                 ProgressView().padding()
+            } else if !ended && (sortsByRating || changedSort) {
+                // A sorted page can move its last title when another page lands. Load more explicitly, rather
+                // than walking the entire feed while the same last card stays on screen.
+                Button(L10n.text("More")) { Task { await loadMore() } }.padding()
+                    .accessibilityIdentifier("discover.douban.loadMore")
             }
         }
         #if os(tvOS)
@@ -2417,20 +2773,65 @@ private struct DoubanListView: View {
         .toolbar(.hidden, for: .navigationBar)
         #else
         .navigationTitle(feed.title)
-        .toolbar { ToolbarItem(placement: .primaryAction) { DiscoverGridSizeMenu(size: $gridSize) } }
+        #if os(macOS)
+        .darkToolbarTitle()
+        #endif
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                sortMenu
+                DiscoverGridSizeMenu(size: $gridSize)
+            }
+        }
         #if os(iOS)
         // This page is painted dark whatever the system setting. Without a dark toolbar scheme the title and
         // back button use the system's light-mode ink, invisible against the dark scroll-edge background until
         // a scroll gives the bar an opaque one; dark mode happened to work because its ink was already light.
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #endif
         #endif
         .background { DiscoverCanvas(poster: items.first?.cover) }
         .foregroundStyle(.white).preferredColorScheme(.dark)
         .task { if items.isEmpty { await loadMore() } }
     }
+    private var sortMenu: some View {
+        Menu {
+            Button {
+                setRatingSort(false)
+            } label: {
+                Label(L10n.text("Default"), menuIcon: sortsByRating ? "list.bullet" : "checkmark")
+            }
+            Button {
+                setRatingSort(true)
+            } label: {
+                Label(L10n.text("Rating ↓"), menuIcon: sortsByRating ? "checkmark" : "arrow.down")
+            }
+        } label: {
+            Label(L10n.text(sortsByRating ? "Rating ↓" : "Sort By"), toolbarIcon: "arrow.up.arrow.down")
+                #if !os(tvOS)
+                .labelStyle(.iconOnly)
+                #endif
+        }
+        #if os(tvOS)
+        .menuStyle(.button).buttonStyle(DiscoverTVChipStyle(active: sortsByRating))
+        #endif
+        .accessibilityIdentifier("discover.douban.sort")
+        .accessibilityLabel(L10n.text(sortsByRating ? "Rating ↓" : "Sort By"))
+    }
+
+    private var sortedCount: some View {
+        // The feed isn't server-sorted: make the size of this (loaded) selection visible.
+        Text(L10n.text("%lld titles", items.count)).foregroundStyle(.secondary)
+    }
+
+    private func setRatingSort(_ on: Bool) {
+        if sortsByRating != on {
+            changedSort = true
+            sortsByRating = on
+        }
+    }
+
     private var cells: some View {
-        ForEach(items) { item in
+        ForEach(displayedItems) { item in
             RouteLink { DoubanTitleView(item: item) } label: {
                 #if os(tvOS)
                 DoubanTile(item: item)
@@ -2444,7 +2845,9 @@ private struct DoubanListView: View {
             .tmdbCardButton()
             #endif
             .accessibilityIdentifier("discover.douban.list.\(item.id)")
-            .task { if item.id == items.last?.id { await loadMore() } }
+            .task(id: sortsByRating) {
+                if !sortsByRating, item.id == items.last?.id { await loadMore() }
+            }
         }
     }
     private func loadMore() async {
@@ -2505,6 +2908,7 @@ private struct DoubanTitleView: View {
 private struct DiscoverLayoutEditor: View {
     @Binding var order: String
     let shown: (DiscoverSection) -> Binding<Bool>
+    let doubanFeedShown: (DoubanCatalog.Feed) -> Binding<Bool>
     /// Whether the hero and a title's page play their trailer by themselves (#6905).
     @StoredSetting("discover.autoplayTrailers") private var autoplaysTrailers = true
     /// Whether a title's page searches the viewer's sources by itself when it opens (#6742).
@@ -2531,6 +2935,11 @@ private struct DiscoverLayoutEditor: View {
                     .accessibilityIdentifier("discover.layout.autoSearchSources")
             } footer: {
                 Text(L10n.text("When off, a title's page waits for Search Sources before searching your sources."))
+            }
+            Section {
+                DiscoverSeriesRegionPicker()
+            } header: {
+                Text(TMDBCalendar.Kind.tv.shelfTitle)
             }
             Section {
                 Toggle(L10n.text("Show Favorite Movies in Favorites"), isOn: $moviesInFavorites)
@@ -2561,6 +2970,18 @@ private struct DiscoverLayoutEditor: View {
                 Text(L10n.text("Drag a shelf to move it."))
                 #endif
             }
+            Section {
+                ForEach(DoubanCatalog.Feed.allCases, id: \.self) { feed in
+                    Toggle(feed.title, isOn: doubanFeedShown(feed))
+                        #if !os(tvOS)
+                        .settingsSwitch()
+                        #endif
+                        .accessibilityIdentifier("discover.layout.douban." + feed.rawValue)
+                }
+                .disabled(!shown(.douban).wrappedValue)
+            } header: {
+                Text(DiscoverSection.douban.title)
+            }
         }
         #if os(iOS)
         // The drag handles from the start: this page is only for arranging.
@@ -2581,6 +3002,12 @@ private struct DiscoverLayoutEditor: View {
 /// built again every time one scrolls back into view (a rail of covers coming in cost about 20 ms, one late frame in
 /// three while scrolling). Each rail stays a lazy row, so only its first covers are built. tvOS and the Mac keep the lazy
 /// stack.
+/// Reads the model for one section by itself, so a list landing draws that section again and not the page.
+private struct DiscoverScope<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
 private struct DiscoverRows<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {

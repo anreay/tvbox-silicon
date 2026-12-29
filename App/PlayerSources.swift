@@ -52,9 +52,26 @@ struct SourceMatchesSheet: View {
     var error: String? = nil
     /// The copy being switched to: its row spins and the others wait.
     var switching: String? = nil
+    /// Stops the switch in flight, where the caller has one to stop.
+    var cancelSwitch: (() -> Void)? = nil
     let choose: (SourceTitleMatch.Candidate) -> Void
     let searchAll: () -> Void
     @Environment(\.dismiss) private var dismiss
+    /// How the copies line up (#5707): as ranked, largest file first, or sharpest picture first — read from
+    /// what each copy's title and note already say, so no source is asked anything more.
+    @AppStorage("sourceCopiesSort") private var sort = "ranked"
+    private func words(_ match: SourceTitleMatch.Candidate) -> String { match.video.name + " " + match.video.remarks }
+    private var shown: [SourceTitleMatch.Candidate] {
+        switch sort {
+        case "largest":
+            return VideoQualityHint.largestFirst(sources.matches, text: words)
+        case "sharpest":
+            return VideoQualityHint.sorted(sources.matches, titles: { [words($0)] },
+                                           sources: { [$0.site.name] })
+        default:
+            return sources.matches
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -62,8 +79,13 @@ struct SourceMatchesSheet: View {
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(.secondary)
                 }
+                if switching != nil, let cancelSwitch {
+                    // The way out of a switch that is taking too long, short of killing the app (#9030).
+                    Button(L10n.text("Cancel Switching"), role: .cancel) { cancelSwitch() }
+                        .accessibilityIdentifier("player.sources.cancelSwitch")
+                }
                 Section {
-                    ForEach(sources.matches) { match in row(match) }
+                    ForEach(shown) { match in row(match) }
                 } footer: {
                     if !sources.finished {
                         HStack(spacing: 8) {
@@ -79,12 +101,29 @@ struct SourceMatchesSheet: View {
                         .accessibilityIdentifier("player.sources.searchAll")
                 }
             }
+            // Cancel Switching comes in over the row just tapped, which moves down for it.
+            .animation(ContinuousMotion.rows, value: switching != nil)
             .navigationTitle(L10n.text("Change Source"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() } }
+                if sources.matches.count > 1 {
+                    ToolbarItem(placement: .automatic) {
+                        Menu {
+                            Picker(L10n.text("Sort By"), selection: Binding(get: { sort }, set: { value in withAnimation(ContinuousMotion.rows) { sort = value } })) {
+                                Label(L10n.text("Best Match"), menuIcon: "text.magnifyingglass").tag("ranked")
+                                Label(L10n.text("Largest File"), menuIcon: "internaldrive").tag("largest")
+                                Label(L10n.text("Sharpest Picture"), menuIcon: "sparkles").tag("sharpest")
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Label(L10n.text("Sort By"), toolbarIcon: "arrow.up.arrow.down")
+                        }
+                        .accessibilityIdentifier("player.sources.sort")
+                    }
+                }
             }
         }
         .environment(\.glassControls, true)
@@ -140,7 +179,8 @@ struct PlayerSourcesSheet: View {
     }
 
     var body: some View {
-        SourceMatchesSheet(sources: sources, error: store.sourceSwitchError, switching: store.switchingSource) { match in
+        SourceMatchesSheet(sources: sources, error: store.sourceSwitchError, switching: store.switchingSource,
+                           cancelSwitch: { store.cancelSourceSwitch() }) { match in
             guard let playing = store.playing, store.switchingSource == nil else { return }
             picked = true
             // The engine-aware position: an mpv/AetherEngine file's AVPlayer stays empty at zero.

@@ -39,6 +39,75 @@ public final class CloudDriveBridge implements AutoCloseable {
     private final Path activity;
     private volatile Proxy proxy;
     private final java.util.concurrent.atomic.AtomicInteger configurationReads = new java.util.concurrent.atomic.AtomicInteger();
+    /**
+     * The `thread` a source declared when unwrapping its own Go multi-thread proxy (#10081), by the CDN link it
+     * wrapped, so the app can read that file on several connections without changing how any other link is read.
+     * The last 256 links, never sent anywhere.
+     */
+    private static final int REVEALED_LIMIT = 256;
+    /** Connections used for bare Quark CDN links that carry no `thread` hint; one connection is throttled (#10081). */
+    private static final int BARE_QUARK_THREAD = 6;
+    private static final Map<String, Integer> revealed = Collections.synchronizedMap(new LinkedHashMap<>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) { return size() > REVEALED_LIMIT; }
+    });
+
+    private static String revealedKey(String address) {
+        int cut = address.length();
+        int query = address.indexOf('?');
+        if (query >= 0 && query < cut) cut = query;
+        int fragment = address.indexOf('#');
+        if (fragment >= 0 && fragment < cut) cut = fragment;
+        return address.substring(0, cut);
+    }
+
+    private static void rememberRevealed(String address, int thread) {
+        // Swift re-encodes query parameters in URL.absoluteString, so register the query-less key as well.
+        String key = revealedKey(address);
+        synchronized (revealed) {
+            if (thread > 1) {
+                revealed.put(address, thread);
+                revealed.put(key, thread);
+            } else {
+                revealed.remove(address);
+                revealed.remove(key);
+            }
+        }
+        shareRevealedWithHost(address, key, thread);
+    }
+
+    /**
+     * On macOS a plugin may run in its own child class loader, giving this class two copies of `revealed`.
+     * The player queries the app class loader's copy, so mirror the registration there when they differ.
+     */
+    private static void shareRevealedWithHost(String address, String key, int thread) {
+        try {
+            Class<?> host = Class.forName("tvbox.runtime.CloudDriveBridge", false, ClassLoader.getSystemClassLoader());
+            if (host == CloudDriveBridge.class) return;
+            var field = host.getDeclaredField("revealed");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, Integer> hostRevealed = (Map<String, Integer>) field.get(null);
+            synchronized (hostRevealed) {
+                if (thread > 1) {
+                    hostRevealed.put(address, thread);
+                    hostRevealed.put(key, thread);
+                } else {
+                    hostRevealed.remove(address);
+                    hostRevealed.remove(key);
+                }
+            }
+        } catch (Throwable ignored) {
+            // A single class loader (iOS/tvOS) already shares this class; nothing to mirror.
+        }
+    }
+
+    /** The `thread` for a link this bridge unwrapped or a bare Quark CDN link, or 0 for other links. */
+    public static int revealedThread(String address) {
+        if (address == null) return 0;
+        Integer thread = revealed.get(address);
+        if (thread == null) thread = revealed.get(revealedKey(address));
+        return thread == null ? 0 : thread;
+    }
 
     public CloudDriveBridge(Path cache) throws IOException {
         activity = cache.resolve("proxy-active");
@@ -589,6 +658,32 @@ public final class CloudDriveBridge implements AutoCloseable {
         }
     }
 
+    /**
+     * Original-quality TV OAuth tokens for plugins whose config center reads {@code TVBox/uc_token.txt} (and the Quark
+     * equivalent). Only subscriptions the viewer granted a TV drive pass {@code tvTokens} in their session input. A
+     * plugin's own newer sign-in is kept, so its refresh token rotation isn't overwritten with a stale copy.
+     */
+    public static void seedTVTokens(JSONObject tvTokens, Path files) {
+        if (tvTokens == null) return;
+        Path shared = files.resolveSibling("external").resolve("TVBox");
+        for (var entry : Map.of("uc_token.txt", "uc_tv_token", "quark_token.txt", "quark_tv_token").entrySet()) {
+            String offered = tvTokens.optString(entry.getValue()).trim();
+            if (offered.isEmpty()) continue;
+            try {
+                JSONObject fresh = new JSONObject(offered);
+                Path file = shared.resolve(entry.getKey());
+                JSONObject saved = null;
+                try { saved = new JSONObject(Files.readString(file, StandardCharsets.UTF_8)); }
+                catch (IOException | JSONException absent) { }
+                if (saved != null && saved.optLong("start_time", 0) > fresh.optLong("start_time", 0)) continue;
+                Files.createDirectories(shared);
+                Files.writeString(file, offered, StandardCharsets.UTF_8);
+            } catch (IOException | JSONException unwritable) {
+                System.err.println("CLOUD_TV_TOKEN_SEED_FAILED " + entry.getKey());
+            }
+        }
+    }
+
     /** The SharedPreferences where the Wex family (王二小's MyPan, 玩偶 and the other AiNew drive lines) keeps sign-ins. */
     public static final String WEX_PREFERENCES = "NewWexFnw_preferences";
 
@@ -857,7 +952,16 @@ public final class CloudDriveBridge implements AutoCloseable {
         return ext.toString();
     }
 
-    public String rewriteAddress(String address) {
+    public String rewriteAddress(String address) { return rewriteAddress(address, 0); }
+
+    private String rewriteAddress(String address, int depth) {
+        if (address == null || depth > 4) return address;
+        // Some drive lines hand the player a bare Quark CDN link instead of the `proxy?url=...&thread=N`
+        // wrapper. #10085 only registered unwrapped links, leaving those on one ~0.1 MB/s connection.
+        // Scoped to dl-pc-*.drive.quark.cn: Emby/115 .strm, HLS playlists and plugin proxies stay untouched.
+        if (depth == 0 && address.startsWith("https://dl-pc-") && address.contains(".drive.quark.cn/")) {
+            rememberRevealed(address, BARE_QUARK_THREAD);
+        }
         // FongMi's player turns proxy://<query> into its local /proxy?<query> server; the aowu Bili spiders
         // (合集, 歌曲, 教育...) answer with these. Give it the loopback form the rules below already route.
         if (address.startsWith("proxy://")) address = "http://127.0.0.1:9978/proxy?" + address.substring("proxy://".length());
@@ -868,7 +972,24 @@ public final class CloudDriveBridge implements AutoCloseable {
         // Preserve Bili's dedicated progressive-MP4 resolver and plain HLS unwrapping.
         if (address.contains("do=bili") || address.contains("do=m3u8")) return address;
         if (address.matches("^http://(127\\.0\\.0\\.1|localhost)(:-?\\d+)?/proxy\\?.*")) {
-            return base() + "media?" + address.substring(address.indexOf('?') + 1);
+            String query = address.substring(address.indexOf('?') + 1);
+            // Aowu's drive lines wrap their CDN link in the plugin's own Go multi-thread proxy:
+            // /proxy?url=<encoded link>&thread=16&remove=true, with no `do`. That binary is an Android ELF
+            // and never listens here, and the plugin's Proxy needs `do=`, so the wrapper only ever answers
+            // 502. Its `thread` config is a switch: 1 or less already returns the bare link; above 1 the
+            // link is still right there in `url`, so hand that to the player instead of the dead wrapper.
+            Map<String,String> parameters = queryParameters(query);
+            if (!parameters.containsKey("do") && parameters.containsKey("url")) {
+                String inner = parameters.get("url").trim();
+                if ((inner.startsWith("http://") || inner.startsWith("https://")) && !inner.equals(address)) {
+                    // Keep the source's own concurrency hint for this exact CDN link. A `thread` of 1 or less
+                    // already means the bare link, so nothing is registered and playback stays untouched.
+                    try { rememberRevealed(inner, Integer.parseInt(parameters.getOrDefault("thread", "1").trim())); }
+                    catch (NumberFormatException ignored) { }
+                    return rewriteAddress(inner, depth + 1);
+                }
+            }
+            return base() + "media?" + query;
         }
         return address;
     }

@@ -11,6 +11,7 @@ struct LivePlatformView: View {
     @State private var areas: [LiveArea] = []
     @State private var areaGroups: [LiveAreaGroup] = []
     @State private var selectedGroup: LiveAreaGroup?
+    @State private var showingFavorites = false
     @State private var area: LiveArea?
     @State private var rooms: [LiveRoom] = []
     @State private var page = 0
@@ -41,16 +42,33 @@ struct LivePlatformView: View {
         _searchable = State(initialValue: platform.searchable)
     }
 
+    /// The saved room address identifies its platform, including installed plugins; names and loaded rooms do not.
+    private var platformFavorites: [Channel] {
+        // If two platforms share a scheme, a saved address cannot distinguish them. Do not attribute it to either.
+        let owners = LivePlatform.all.filter { $0.scheme == platform.scheme }
+        guard owners.count == 1, owners.first?.id == platform.id else { return [] }
+        return store.favorites.liveChannels.filter {
+            $0.url.scheme?.lowercased() == platform.scheme && $0.url.host() == "room" &&
+                !$0.url.lastPathComponent.isEmpty && $0.url.lastPathComponent != "/"
+        }
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if trimmed.isEmpty { browse } else { LiveRoomSearch(platform: platform, query: trimmed) }
+                if trimmed.isEmpty { browse } else {
+                    LiveRoomSearch(platform: platform, query: trimmed, signIn: canSignIn ? AnyView(signInPage) : nil) { await lookForSignIn($0) }
+                }
             }.pageContainer()
         }
         .screenBackdrop()
         .liveSearchable(searchable, text: $query, prompt: L10n.text("Search %@", platform.name))
         .screenTitle(platform.name)
         .onAppear { searchable = platform.searchable }
+        .onChange(of: platformFavorites.isEmpty) { _, empty in
+            if empty { showingFavorites = false }
+        }
+        .onChange(of: store.profile.id) { _, _ in showingFavorites = false }
         #if !os(tvOS)
         .toolbar { Button { reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(loader != nil).accessibilityLabel(L10n.text("Refresh")) }
         #endif
@@ -88,17 +106,24 @@ struct LivePlatformView: View {
 
     private var areaPinScope: String { PinnedTabs.scope(kind: "livePlatform", owner: platform.id) }
     @ViewBuilder private var browse: some View {
+        let favorites = platformFavorites
+        let favoritesSelected = showingFavorites && !favorites.isEmpty
         if platform.account == "douyin" && !searchable { DouyinSignInBanner() }
-        if areaGroups.count > 1 {
-            ChipRow(scrollTo: selectedGroup?.id) {
+        if areaGroups.count > 1 || !favorites.isEmpty {
+            ChipRow(scrollTo: favoritesSelected ? "favorites" : selectedGroup.map { "group:" + $0.id }) {
                 // Lazy: a platform can list hundreds of categories, and hundreds of glass chips made at once in one
                 // glass container stuttered as the row scrolled (#3587). Only the chips in view are made.
                 GlassGroup(spacing: 8) {
                     LazyHStack(spacing: 8) {
+                        if !favorites.isEmpty {
+                            Chip(title: L10n.text("Favorites"), selected: favoritesSelected, symbol: "heart.fill") {
+                                showingFavorites.toggle()
+                            }.id("favorites")
+                        }
                         ForEach(store.pinnedTabs.arrange(areaGroups, scope: areaPinScope, id: \.id)) { group in
                             let pinned = store.pinnedTabs.contains(scope: areaPinScope, id: group.id)
-                            Chip(title: ContentText.display(group.name), selected: selectedGroup?.id == group.id, symbol: pinned ? "pin.fill" : nil) { select(group) }
-                                .id(group.id)
+                            Chip(title: ContentText.display(group.name), selected: !favoritesSelected && selectedGroup?.id == group.id, symbol: pinned ? "pin.fill" : nil) { select(group) }
+                                .id("group:" + group.id)
                                 .pinTabMenu(pinned: pinned) {
                                     store.pinnedTabs.toggle(scope: areaPinScope, id: group.id)
                                     if !pinned { select(group) }
@@ -107,9 +132,34 @@ struct LivePlatformView: View {
                     }
                 }.padding(.vertical, 4)
             }
-        } else if areaGroups.isEmpty && loader != nil {
+        }
+        if areaGroups.isEmpty && loader != nil && !favoritesSelected {
             ChipSkeletonRow()
         }
+        if favoritesSelected {
+            favoriteGrid(favorites)
+        } else {
+            areaContents
+        }
+    }
+
+    /// Use the saved channels, not a filtered page of the remote platform; saved rooms may be off air.
+    private func favoriteGrid(_ channels: [Channel]) -> some View {
+        let origin = store.importOrigin
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.cardMin), spacing: 12)], spacing: 12) {
+            ForEach(channels) { channel in
+                ChannelCard(channel: channel, showsStatus: true) { tapped in
+                    guard store.importOrigin == origin else { return }
+                    let current = platformFavorites
+                    guard let saved = current.first(where: { $0.id == tapped.id }) else { return }
+                    // With the favorites of every platform to switch through, not only this one's (#10109).
+                    store.watchFavorite(saved)
+                }
+            }
+        }.tvFocusSection()
+    }
+
+    @ViewBuilder private var areaContents: some View {
         if let selectedGroup, selectedGroup.isHierarchical, selectedGroup.areas.count > 1 {
             // Second-level areas pin within their own group, never across the platform's other groups.
             let subPinScope = areaPinScope + "|" + selectedGroup.id
@@ -129,45 +179,48 @@ struct LivePlatformView: View {
                 }.padding(.vertical, 4)
             }
         }
-        if let error {
-            #if !os(tvOS)
-            if needsSignIn, signInFlow != nil || qrPlan != nil || deviceCode {
-                // The Mac has no camera app to hand: the code first. A phone can't scan its own screen: the page first.
-                EmptyPage(symbol: "person.crop.circle.badge.exclamationmark", title: L10n.text("Sign In to %@", platform.name),
-                          message: L10n.text("%@ shows its live rooms once you sign in. The sign-in stays on this device.", platform.name),
-                          action: L10n.text("Sign In"), actionSymbol: "person.crop.circle", perform: {
-                              if deviceCode { deviceSignIn = true; return }
-                              #if os(macOS)
-                              if qrPlan != nil { qrSignIn = true } else { signingIn = true }
-                              #else
-                              if signInFlow != nil { signingIn = true } else { qrSignIn = true }
-                              #endif
-                          }) { EmptyView() }
-                    .padding(.vertical, 24)
-            } else {
-                failure(error)
-            }
-            #else
-            if needsSignIn, qrPlan != nil || deviceCode {
-                EmptyPage(symbol: "person.crop.circle.badge.exclamationmark", title: L10n.text("Sign In to %@", platform.name),
-                          message: L10n.text("%@ shows its live rooms once you sign in. The sign-in stays on this device.", platform.name),
-                          action: deviceCode ? L10n.text("Sign In") : L10n.text("Sign In by QR Code"), actionSymbol: "qrcode",
-                          perform: { if deviceCode { deviceSignIn = true } else { qrSignIn = true } }) { EmptyView() }
-                    .padding(.vertical, 24).tvFocusSection()
-            } else {
-                failure(error)
-            }
-            #endif
-        }
+        if let error { if canSignIn { signInPage } else { failure(error) } }
         if let feed, let area, LiveCatalog.isHome(area), feed.sections.count > 1 || !feed.banners.isEmpty {
             LiveHomeFeedView(feed: feed, areas: areas) { select($0) }
         } else {
-            LiveRoomGrid(rooms: rooms) { room in if room.id == rooms.last?.id { more() } }
+            LiveRoomGrid(rooms: rooms, pager: pager) { room in if room.id == rooms.last?.id { more() } }
         }
         if loader != nil && rooms.isEmpty { ProgressView().frame(maxWidth: .infinity).padding(.vertical, 60) }
         if loader == nil && error == nil && page > 0 && rooms.isEmpty {
             EmptyResults(symbol: "dot.radiowaves.left.and.right", title: L10n.text("No Live Rooms"))
         }
+    }
+
+    /// The platform asks for a sign-in the app can offer.
+    private var canSignIn: Bool {
+        #if os(tvOS)
+        needsSignIn && (qrPlan != nil || deviceCode)
+        #else
+        needsSignIn && (signInFlow != nil || qrPlan != nil || deviceCode)
+        #endif
+    }
+
+    private var signInPage: some View {
+        #if !os(tvOS)
+        // The Mac has no camera app to hand: the code first. A phone can't scan its own screen: the page first.
+        EmptyPage(symbol: "person.crop.circle.badge.exclamationmark", title: L10n.text("Sign In to %@", platform.name),
+                  message: L10n.text("%@ shows its live rooms once you sign in. The sign-in stays on this device.", platform.name),
+                  action: L10n.text("Sign In"), actionSymbol: "person.crop.circle", perform: {
+                      if deviceCode { deviceSignIn = true; return }
+                      #if os(macOS)
+                      if qrPlan != nil { qrSignIn = true } else { signingIn = true }
+                      #else
+                      if signInFlow != nil { signingIn = true } else { qrSignIn = true }
+                      #endif
+                  }) { EmptyView() }
+            .padding(.vertical, 24)
+        #else
+        EmptyPage(symbol: "person.crop.circle.badge.exclamationmark", title: L10n.text("Sign In to %@", platform.name),
+                  message: L10n.text("%@ shows its live rooms once you sign in. The sign-in stays on this device.", platform.name),
+                  action: deviceCode ? L10n.text("Sign In") : L10n.text("Sign In by QR Code"), actionSymbol: "qrcode",
+                  perform: { if deviceCode { deviceSignIn = true } else { qrSignIn = true } }) { EmptyView() }
+            .padding(.vertical, 24).tvFocusSection()
+        #endif
     }
 
     private func failure(_ error: String) -> some View {
@@ -179,6 +232,11 @@ struct LivePlatformView: View {
 
     /// Shows `error`, and whether signing in to the plugin's platform would help.
     private func show(_ error: Error) async {
+        await lookForSignIn(error)
+        self.error = ErrorPresentation.reason(for: error)
+    }
+
+    private func lookForSignIn(_ error: Error) async {
         let code = (error as? LivePluginError)?.code
         needsSignIn = platform.plugin != nil && (code == "AUTH_REQUIRED" || code == "AUTH_EXPIRED")
         #if !os(tvOS)
@@ -186,7 +244,6 @@ struct LivePlatformView: View {
         #endif
         if needsSignIn, qrPlan == nil, let id = platform.plugin { qrPlan = await LivePlugins.shared.qrLogin(id) }
         if needsSignIn, !deviceCode, let id = platform.plugin { deviceCode = await LivePlugins.shared.signsInByDeviceCode(id) }
-        self.error = ErrorPresentation.reason(for: error)
     }
 
     private func reload() {
@@ -221,12 +278,14 @@ struct LivePlatformView: View {
     }
 
     private func select(_ group: LiveAreaGroup) {
+        showingFavorites = false
         guard group.id != selectedGroup?.id, let first = defaultArea(in: group) else { return }
         selectedGroup = group
         selectArea(first)
     }
 
     private func select(_ value: LiveArea) {
+        showingFavorites = false
         guard value != area else { return }
         if let group = areaGroups.first(where: { $0.areas.contains(value) }) { selectedGroup = group }
         selectArea(value)
@@ -240,6 +299,12 @@ struct LivePlatformView: View {
 
     private func defaultArea(in group: LiveAreaGroup) -> LiveArea? {
         group.areas.first { ["全部", "all", "全部直播"].contains($0.name.lowercased()) } ?? group.areas.first
+    }
+
+    /// The rooms after those on the page, for the player's channel list.
+    private func pager() -> LiveRoomPager? {
+        guard !exhausted, page > 0, let area, !LiveCatalog.isHome(area) else { return nil }
+        return LiveRoomPager(after: page) { [platform] in try await LiveCatalog.rooms(platform, area: area, page: $0).map(\.channel) }
     }
 
     /// The next page of the selected area.
@@ -365,13 +430,21 @@ private struct LiveBannerCard: View {
 private struct LiveRoomSearch: View {
     let platform: LivePlatform
     let query: String
+    /// The page's sign-in, once `failed` found that the platform wants one: only its rooms offered it, and a search ended on
+    /// "Sign in to this platform to see this." with nowhere to do so (#10469).
+    var signIn: AnyView?
+    var failed: (Error) async -> Void = { _ in }
     @State private var rooms: [LiveRoom] = []
     @State private var searching = false
     @State private var error: String?
+    /// Counts the sign-ins, each of which searches again.
+    @State private var signIns = 0
 
     var body: some View {
         Group {
-            if let error {
+            if error != nil, let signIn {
+                signIn
+            } else if let error {
                 let shown = ErrorPresentation.summarize(error, fallback: L10n.text("Check your network connection and try again."))
                 ErrorState(title: L10n.text("Search Failed"), message: shown.message,
                            details: shown.details, symbol: "exclamationmark.magnifyingglass")
@@ -383,7 +456,10 @@ private struct LiveRoomSearch: View {
                 LiveRoomGrid(rooms: rooms)
             }
         }
-        .task(id: query) {
+        .onReceive(NotificationCenter.default.publisher(for: LivePluginAccounts.changed).receive(on: RunLoop.main)) { note in
+            if error != nil, note.object as? String == platform.plugin { signIns += 1 }
+        }
+        .task(id: "\(signIns) \(query)") {
             // The view is reused as query changes; drop the last keyword's rooms so they don't show as this
             // keyword's while the new search is debounced and in flight (as LiveSearchResults does below).
             searching = true; error = nil; rooms = []
@@ -395,6 +471,8 @@ private struct LiveRoomSearch: View {
             catch {
                 guard !Task.isCancelled else { return }
                 Diagnostics.shared.failure("live", "\(platform.id) search", error)
+                await failed(error)
+                guard !Task.isCancelled else { return }
                 self.error = ErrorPresentation.reason(for: error); rooms = []
             }
             if !Task.isCancelled { searching = false }
@@ -419,6 +497,7 @@ struct MenuDismissGuard {
 
 struct LiveRoomGrid: View {
     let rooms: [LiveRoom]
+    var pager: () -> LiveRoomPager? = { nil }
     var appeared: (LiveRoom) -> Void = { _ in }
     /// Shared across the grid: a menu opened on one card must swallow the tap aimed at another (#7324).
     @State private var menuGuard = MenuDismissGuard()
@@ -428,7 +507,7 @@ struct LiveRoomGrid: View {
         let unique = rooms.filter { seen.insert($0.id).inserted }
         LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.tileMin), spacing: Layout.cardSpacing)], spacing: Layout.gridRowSpacing) {
             ForEach(unique) { room in
-                LiveRoomCard(room: room, menuGuard: $menuGuard).onAppear { appeared(room) }
+                LiveRoomCard(room: room, rooms: unique, pager: pager, menuGuard: $menuGuard).onAppear { appeared(room) }
             }
         }
     }
@@ -448,8 +527,13 @@ struct LiveSearchResults: View {
     private var playlistSources: [LiveSource] { sources.filter { !$0.isBuiltIn } }
     private var channels: [Channel] {
         var seen = Set<String>()
+        // With Merge Channels Across Playlists on, the same channel from every playlist is
+        // one result (#7618): playback already gathers its lines from the other playlists
+        // and moves to the next on failure, so the repeats only bury the other channels.
+        let merging = LiveLineIndex.isOn
         return playlistSources.flatMap { playlists[$0.id] ?? [] }
-            .filter { $0.name.localizedCaseInsensitiveContains(query) && seen.insert($0.id).inserted }
+            .filter { $0.name.localizedCaseInsensitiveContains(query)
+                && seen.insert(merging ? LiveChannelName.key($0.name) : $0.id).inserted }
     }
     private var finished: Bool { !loadingPlaylists && platforms.allSatisfy { found[$0] != nil || failures[$0] != nil } }
 
@@ -504,8 +588,9 @@ struct LiveSearchResults: View {
 
     /// Plays a channel found here with the rest of its playlist to switch through in the player (#1172).
     private func watch(_ channel: Channel) {
-        let lists = playlistSources.map { (title: $0.name, channels: playlists[$0.id] ?? []) }
-        if let lineup = LiveLineup.first(holding: channel, in: lists) { store.watch(channel, in: lineup) } else { store.playing = channel }
+        // The playlist it is in goes with it, for Play Last Channel and the recent channels.
+        guard let source = playlistSources.first(where: { playlists[$0.id]?.contains { $0.id == channel.id } == true }) else { store.playing = channel; return }
+        store.watch(channel, in: LiveLineup(title: source.name, channels: playlists[source.id] ?? []), source: source)
     }
 
     private func section(_ platform: LivePlatform) -> some View {
@@ -535,6 +620,10 @@ struct LiveSearchResults: View {
 struct LiveRoomCard: View {
     @Environment(Store.self) private var store
     let room: LiveRoom
+    /// The rooms around this one, which travel with it into the player (#9135): its channel list and Previous/Next
+    /// Channel switch rooms without leaving, as a playlist's channels do.
+    var rooms: [LiveRoom] = []
+    var pager: () -> LiveRoomPager? = { nil }
     /// Set by the grid so a tap that only leaves the favorite menu doesn't open this room (#7324).
     @Binding var menuGuard: MenuDismissGuard
 
@@ -545,7 +634,17 @@ struct LiveRoomCard: View {
             // Leaving the long-press favorite menu is one tap; don't let it start playback too (#7324).
             if menuGuard.consumesTap() { return }
             #endif
-            store.playing = room.channel
+            // A favorite streamer switches among the favorites (#9135, #4995): in landscape the
+            // channel list is then the favorites, ready to hop between them. Any other room
+            // switches among the rooms it was picked from.
+            let lineup = rooms.count > 1 ? LiveLineup(title: L10n.text("Live Rooms"), channels: rooms.map(\.channel), isRooms: true, more: pager()) : nil
+            if store.favorites.liveChannels.contains(where: { $0.id == room.channel.id }) {
+                store.watchFavorite(room.channel, among: lineup)
+            } else if let lineup {
+                store.watch(room.channel, in: lineup)
+            } else {
+                store.playing = room.channel
+            }
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 Color.clear.aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -561,7 +660,7 @@ struct LiveRoomCard: View {
                     }
                     .coverOverlay(alignment: .bottomTrailing) {
                         if room.online > 0 {
-                            Label(room.online.formatted(.number.notation(.compactName)), systemImage: "person.2.fill")
+                            Label(room.online.formatted(.number.notation(.compactName).locale(L10n.locale)), systemImage: "person.2.fill")
                                 .font(.caption2.weight(.semibold)).foregroundStyle(.white).labelStyle(.titleAndIcon)
                                 .padding(.horizontal, 7).padding(.vertical, 3)
                                 .glassSurface(.regular.tint(.black.opacity(0.45)), in: Capsule()).padding(8)
@@ -660,15 +759,17 @@ struct LivePlatformCard: View {
         Color.clear.aspectRatio(16.0 / 9.0, contentMode: .fit)
             // A cover fills the card and runs past it (some are portrait); clipping hides that but still lets it
             // take clicks, so on the Mac the card above a portrait cover didn't open.
-            .background { backdrop.allowsHitTesting(false) }
+            .background { backdrop.allowsHitTesting(false).animation(.easeOut(duration: 0.3), value: room) }
             // Shade under the caption so white text reads on any cover.
             .overlay { LinearGradient(stops: [.init(color: .black.opacity(0.15), location: 0), .init(color: .clear, location: 0.3), .init(color: .black.opacity(0.85), location: 1)], startPoint: .top, endPoint: .bottom) }
-            .overlay(alignment: .topTrailing) { if room != nil { badge.padding(padding) } }
-            .overlay(alignment: .bottomLeading) { caption.padding(padding) }
+            .overlay(alignment: .topTrailing) { ZStack { if room != nil { badge.padding(padding) } }.animation(.easeOut(duration: 0.3), value: room) }
+            .overlay(alignment: .bottomLeading) { caption.padding(padding).animation(.easeOut(duration: 0.3), value: room) }
             .clipShape(shape)
             .contentShape(shape)
             .overlay { shape.strokeBorder(.white.opacity(focused ? 0.95 : 0.1), lineWidth: focused ? 4 : 1) }
-            .animation(.easeOut(duration: 0.3), value: room)
+            // Only what is on the card fades in, never the card: rooms come in just as the page opens and its rows are
+            // still finding their places, and an animation on the whole card can move it there slowly too (#9626).
+            .geometryGroup()
             .onAppear { LivePreviews.shared.load(platform) }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(platform.name)
@@ -707,7 +808,7 @@ struct LivePlatformCard: View {
                     // A phone's card has room for the audience only.
                     if !Self.compact || room.online == 0 { Text(ContentText.display(room.host.isEmpty ? room.title : room.host)).lineLimit(1) }
                     if room.online > 0 {
-                        Label(room.online.formatted(.number.notation(.compactName)), systemImage: "person.2.fill")
+                        Label(room.online.formatted(.number.notation(.compactName).locale(L10n.locale)), systemImage: "person.2.fill")
                             .labelStyle(.titleAndIcon).lineLimit(1).layoutPriority(1)
                     }
                 } else {
@@ -760,7 +861,7 @@ struct LivePlatformMark: View {
 extension View {
     /// The system search, on platforms that can search.
     @ViewBuilder func liveSearchable(_ enabled: Bool, text: Binding<String>, prompt: String) -> some View {
-        if enabled && !Self.hidesSearchForScreenshots { catalogSearchable(text: text, prompt: prompt) } else { self }
+        if enabled && !Self.hidesSearchForScreenshots { browseSearchable(text: text, prompt: prompt) } else { self }
     }
     /// `-qaHideSearch 1` (debug builds) leaves out the search field, whose tvOS keyboard would fill
     /// the top of website screenshots.

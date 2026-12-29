@@ -13,6 +13,16 @@ struct MusicMacBar: View {
     @State private var showsLyricsPicker = false
     @State private var showsSongInfo = false
     @State private var showsSkip = false
+    /// The song the bar still shows while it leaves.
+    @State private var lastTrack: MusicTrack?
+    /// The width the page gives the bar. Every button needs 530 pt: beside the assistant in a smaller window the page has
+    /// less, and the bar's own width pushed the assistant past the window's edge (#9624). There it keeps the buttons
+    /// used most; the others are in Now Playing, a click on the song away.
+    @State private var width: CGFloat = 720
+    /// This bar's cover, and the one Now Playing was opened from: each page has its own bar.
+    @State private var cover = CoverZoom()
+    static private(set) var cover: CoverZoom?
+    private var narrow: Bool { width < 530 }
     #if DEBUG
     private static var qaOpened = false
     #endif
@@ -21,7 +31,9 @@ struct MusicMacBar: View {
         let music = store.music
         HStack(spacing: 8) {
             HStack(spacing: 0) {
+                if !narrow {
                 MusicMacButton(symbol: music.playOrder.symbol, label: music.playOrder.label, size: 11, on: music.playOrder != .inOrder) { music.cyclePlayOrder() }
+                }
                 // A podcast skips within the episode (#7406).
                 if music.isPodcast {
                     MusicMacButton(symbol: "gobackward.15", label: "Back 15 Seconds", size: 14, prominent: true) { music.skip(by: -15) }
@@ -34,24 +46,31 @@ struct MusicMacBar: View {
                 } else {
                     MusicMacButton(symbol: "forward.fill", label: "Next", size: 14, prominent: true) { music.next() }.disabled(!music.canAdvance)
                 }
+                if !narrow {
                 MusicMacButton(symbol: "repeat", label: L10n.text(music.activeListRepeat ? "Repeat All" : "Repeat Off"), size: 11, on: music.activeListRepeat) { music.toggleListRepeat() }
                     .disabled(!music.offersRepeat)
+                }
             }
             song(music)
             HStack(spacing: 0) {
                 MusicMacMenu(showsChannels: $showsChannels, showsSongInfo: $showsSongInfo, showsSkip: $showsSkip, showsLyricsPicker: $showsLyricsPicker)
+                if !narrow {
                 MusicMacButton(symbol: "quote.bubble", label: "Lyrics", size: 13) { open(.lyrics) }
                 MusicMacButton(symbol: "list.bullet", label: "Up Next", size: 13) { open(.queue) }
                 MusicMacRoutePicker(player: music.player).frame(width: 30, height: 30).help(L10n.text("AirPlay"))
+                }
                 MusicMacVolumeButton()
+                if !narrow {
                 MusicMacButton(symbol: "pip.enter", label: "Mini Player", size: 13) { openWindow(id: MusicMacMiniPlayer.windowID) }
+                }
             }
         }
         .padding(.horizontal, 10)
         .frame(height: 54)
         .glassSurface(.regular, in: Capsule())
         .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
-        .frame(maxWidth: 720)
+        .frame(minWidth: 0, maxWidth: 720)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .padding(.horizontal, Layout.gutter).padding(.bottom, 12)
         .sheet(isPresented: $showsChannels) { MusicAudioSourceView() }
         #if DEBUG
@@ -81,16 +100,23 @@ struct MusicMacBar: View {
         let music = store.music
         if music.presentsPlayer && music.nowPlayingPanel == panel { music.presentsPlayer = false; return }
         music.nowPlayingPanel = panel
+        Self.cover = cover
         music.presentsPlayer = true
     }
 
     /// Cover, title and artist over a hairline of progress; the whole of it opens Now Playing.
     private func song(_ music: MusicPlaybackSession) -> some View {
-        Button { open(music.nowPlayingPanel) } label: {
+        let track = music.track ?? lastTrack
+        return Button { open(music.nowPlayingPanel) } label: {
             HStack(spacing: 10) {
-                MusicArtwork(url: music.track?.artwork, size: 36)
+                MusicArtwork(url: track?.artwork, size: 36).environment(\.coverZoom, cover).musicCoverPlace(.bar)
+                    // Large, for the way into Now Playing: the bar's own is decoded at its size.
+                    .task(id: track?.artwork) {
+                        cover.large = nil
+                        if let url = track?.artwork, let image = await PosterPalette.image(url), !Task.isCancelled { cover.large = image }
+                    }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(music.track?.title ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text(track?.title ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     Group {
                         if let notice = music.notice {
                             Text(notice).foregroundStyle(Brand.amber)
@@ -99,12 +125,13 @@ struct MusicMacBar: View {
                         } else if music.phase == .resolving {
                             Text(L10n.text("Finding the best channel…"))
                         } else {
-                            Text(MusicMacNowPlaying.byline(music.track))
+                            Text(MusicMacNowPlaying.byline(track))
                         }
                     }
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if !narrow { MusicMacTimes() }
             }
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -112,9 +139,10 @@ struct MusicMacBar: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .frame(minWidth: 160, maxWidth: 360)
+        .frame(minWidth: narrow ? 60 : 160, maxWidth: 360)
         .help(L10n.text("Now Playing"))
         .accessibilityLabel(L10n.text("Now Playing"))
+        .onChange(of: music.track, initial: true) { _, track in if let track { lastTrack = track } }
     }
 }
 
@@ -127,15 +155,28 @@ extension View {
 
 private struct MusicBarInset: ViewModifier {
     @Environment(Store.self) private var store
+    @State private var shown: ListeningStrip??
+    private var shows: ListeningStrip? { ListeningStrip.shown(store) }
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.music.showsStrip(videoPlaying: store.playing != nil) {
+            // Always there, so the bar's coming and going is heard: it rises in and the page makes room for it.
+            VStack(spacing: 0) {
+            if (shown ?? shows) != nil {
                 // 閱讀器隱藏控制列時，音樂列也淡出；保留安全區域的高度，頁面文字不會因此重新排版。
-                MusicMacBar()
+                Group {
+                    if (shown ?? shows) == .book {
+                        NovelListeningBar()
+                            .frame(height: 54).glassSurface(.regular, in: Capsule()).shadow(color: .black.opacity(0.12), radius: 16, y: 6)
+                            .frame(maxWidth: 480).padding(.horizontal, Layout.gutter).padding(.bottom, 12)
+                    } else { MusicMacBar() }
+                }
                     .opacity(store.readerChromeVisible ? 1 : 0)
                     .allowsHitTesting(store.readerChromeVisible)
                     .animation(.smooth(duration: 0.2), value: store.readerChromeVisible)
+                    .transition(ContinuousMotion.barTransition)
             }
+            }
+            .lingers(shows, in: $shown)
         }
     }
 }
@@ -291,6 +332,20 @@ struct MusicMacProgressLine: View {
     }
 }
 
+/// Elapsed and total beside the song (#6317): the hairline alone said how far, not how long. A view of its own, like the
+/// hairline, so the bar around it isn't drawn again as the song plays.
+private struct MusicMacTimes: View {
+    @Environment(Store.self) private var store
+    var body: some View {
+        let music = store.music
+        if let duration = music.duration, duration > 0 {
+            Text(MusicTime.text(min(music.seekingTo ?? music.position, duration)) + " / " + MusicTime.text(duration))
+                .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 /// A borderless round control: secondary at rest, filled behind when switched on.
 struct MusicMacButton: View {
     let symbol: String
@@ -300,6 +355,8 @@ struct MusicMacButton: View {
     /// Drawn in the primary colour without being on, like the play button.
     var prominent = false
     var frame: CGFloat = 30
+    /// False where a light of the row's own slides to the button that is on.
+    var lit = true
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.isEnabled) private var enabled
@@ -311,7 +368,7 @@ struct MusicMacButton: View {
                 .foregroundStyle(on || prominent ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .opacity(enabled ? 1 : 0.4)
                 .frame(width: frame, height: frame)
-                .background(Color.primary.opacity(on ? 0.14 : hovering && enabled ? 0.07 : 0), in: Circle())
+                .background(Color.primary.opacity(on ? (lit ? 0.14 : 0) : hovering && enabled ? 0.07 : 0), in: Circle())
                 .contentShape(Circle())
                 .contentTransition(.symbolEffect(.replace))
         }
@@ -379,6 +436,7 @@ struct MusicMacMenu: View {
     @Binding var showsLyricsPicker: Bool
     @State private var showsLyricsLook = false
     @State private var showsSound = false
+    @State private var showsSpeed = false
     var body: some View {
         let music = store.music
         Menu {
@@ -399,6 +457,15 @@ struct MusicMacMenu: View {
             }
             // The quality playing, and another for this song or as the default (#4882); the equalizer and the rest (#1861).
             if music.offersQuality { MusicQualityMenu() }
+            // Listening chapters play faster or slower (#2540, #9382): the phone's Now Playing has
+            // the speed beside its transport, the Mac's menu had none, so a book on the Mac was 1×.
+            if music.offersSpeed {
+                Menu {
+                    MusicSpeedChoices(music: music) { showsSpeed = true }
+                } label: {
+                    Label(L10n.text("Playback Speed"), menuIcon: "speedometer")
+                }
+            }
             MusicSoundMenuButton { showsSound = true }
             // A book's intro and outro, for all its chapters (#1486); never a song's.
             if music.canSkip { SkipTimesMenuButton(session: music) { showsSkip = true } }
@@ -435,7 +502,7 @@ struct MusicMacMenu: View {
             }
             .pickerStyle(.menu)
             SleepTimerMenu(item: music.sleepItem)
-            Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), menuIcon: "xmark") }
+            Button(role: .destructive) { music.stopFromBar() } label: { Label(L10n.text("Stop"), menuIcon: "xmark") }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 30, height: 30).contentShape(Circle())
@@ -444,6 +511,7 @@ struct MusicMacMenu: View {
         .fixedSize()
         .help(L10n.text("More"))
         .accessibilityLabel(L10n.text("More"))
+        .popover(isPresented: $showsSpeed) { MusicListeningSpeedControls(music: music).frame(width: 300) }
         .sheet(isPresented: $showsSound) { MusicSoundView().environment(store) }
         // The same menu is in the bar and in Now Playing: either way the page opens on the section's stack.
         .environment(\.openRoute, .underNowPlaying(store))
@@ -570,6 +638,7 @@ struct MusicMacNowPlaying: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // The cover opens the album too, as the title does.
                     MusicTrackLink(.album, track: music.track) { MusicLargeArtwork(url: music.track?.artwork, lookup: .song(music.track), size: art) }
+                        .coverLanding(cornerRadius: art * 0.12)
                         .shadow(color: .black.opacity(0.4), radius: 26, y: 14)
                         // As in Music, the cover steps back while paused.
                         .scaleEffect(music.isPlaying || music.busy ? 1 : 0.9)
@@ -685,17 +754,19 @@ struct MusicMacNowPlaying: View {
             }
             if music.nowPlayingPanel == .lyrics, music.lyrics?.lines.contains(where: { $0.translation != nil }) == true {
                 MusicMacButton(symbol: "character.bubble", label: showsTranslation ? "Hide Translation" : "Show Translation",
-                               size: 14, on: showsTranslation, frame: 34) { showsTranslation.toggle() }
+                               size: 14, on: showsTranslation, frame: 34) { withAnimation(ContinuousMotion.settle) { showsTranslation.toggle() } }
                     .glassSurface(.regular, in: Circle())
             }
             HStack(spacing: 2) {
                 ForEach([MusicNowPlayingPanel.lyrics, .queue], id: \.self) { panel in
                     MusicMacButton(symbol: panel == .lyrics ? "quote.bubble" : "list.bullet", label: panel == .lyrics ? "Lyrics" : "Up Next",
-                                   size: 13, on: music.nowPlayingPanel == panel, frame: 30) {
+                                   size: 13, on: music.nowPlayingPanel == panel, frame: 30, lit: false) {
                         withAnimation(.smooth(duration: 0.3)) { music.nowPlayingPanel = panel }
                     }
+                    .macSelected(music.nowPlayingPanel == panel, id: panel == .lyrics ? "lyrics" : "queue", in: "panel")
                 }
             }
+            .macHighlights(["panel"], color: .primary.opacity(0.14), radius: 15)
             .padding(2)
             .glassSurface(.regular, in: Capsule())
         }

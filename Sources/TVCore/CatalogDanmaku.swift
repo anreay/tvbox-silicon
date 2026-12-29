@@ -208,9 +208,40 @@ public enum CatalogDanmakuMatcher {
 
     /// Exact work/season matches with a conservative spelling fallback. Multiple platforms are kept separate by the resolver; duplicate
     /// editions within one platform remain ambiguous. Unknown aggregators can expose a requested platform.
+    ///
+    /// A source may end a title with its year ("新聊斋2026") where the catalogs list the work without it, so when the title
+    /// as written finds nothing it is matched without the year too, and only with a work the catalog dates to that year.
     static func animeCandidates(title: String, year: String?, source: DanmakuProvider,
- matchingMode: DanmakuTitleMatchingMode = .smart,
+                                matchingMode: DanmakuTitleMatchingMode = .smart,
                                 in results: [CatalogDanmakuAnime]) -> [CatalogDanmakuAnime] {
+        let found = candidatesAsNamed(title: title, year: year, source: source, matchingMode: matchingMode, in: results)
+        guard found.isEmpty, let dated = trailingYear(title), (year.flatMap(parseYear) ?? dated.year) == dated.year else { return found }
+        return candidatesAsNamed(title: dated.title, year: dated.year, source: source, matchingMode: matchingMode,
+                                 in: results.filter { $0.year == dated.year })
+    }
+
+    /// A title that ends in a year ("新聊斋2026", "新聊斋（2026）"), apart from it, or nil. The year can be the title's own
+    /// ("请回答1988"), so the title is always tried whole first.
+    static func trailingYear(_ title: String) -> (title: String, year: String)? {
+        let text = withoutReleaseNotes(title)
+        guard let range = text.range(of: #"(?<![0-9])(?:[（(]\s*(?:19|20)[0-9]{2}\s*[）)]|(?:19|20)[0-9]{2})$"#, options: .regularExpression) else { return nil }
+        let base = text[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized(base).isEmpty else { return nil }
+        return (base, String(text[range].filter { $0.isASCII && $0.isNumber }))
+    }
+
+    /// What the search field starts with: the title without the year its source put after it ("新聊斋2026"), which the
+    /// services' own search finds nothing for (#10416). A year that isn't the work's ("请回答1988") is part of the title.
+    public static func searchTitle(_ title: String, year: String?, now: Date = Date()) -> String {
+        let text = withoutReleaseNotes(title)
+        guard let split = trailingYear(text), let number = Int(split.year) else { return text }
+        if let year, !year.isEmpty { return year.contains(split.year) ? split.title : text }
+        let current = Calendar(identifier: .gregorian).component(.year, from: now)
+        return (current - 1...current + 1).contains(number) ? split.title : text
+    }
+
+    private static func candidatesAsNamed(title: String, year: String?, source: DanmakuProvider, matchingMode: DanmakuTitleMatchingMode,
+                                          in results: [CatalogDanmakuAnime]) -> [CatalogDanmakuAnime] {
         let metadata = titleMetadata(title), key = canonicalTitle(metadata.title) , requestedSeason = SeasonTitles.parse(metadata.title).season, work = workKey(metadata.title)
         guard !key.isEmpty else { return [] }
         let requestedYear = year.flatMap(parseYear) ?? metadata.year
@@ -385,7 +416,7 @@ public enum CatalogDanmakuMatcher {
             || title.range(of: #"(?i)(?:^|[\s【\[])SP\s*\d"#, options: .regularExpression) != nil
     }
 
-    static func explicitEpisodeNumber(_ title: String) -> Int? {
+    public static func explicitEpisodeNumber(_ title: String) -> Int? {
         guard !isExtra(title) else { return nil }
         // Service titles often prefix the platform and work name: 【qq】 三体 第1集 …
         let pattern = #"第\s*([0-9]{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话話回期]"#
@@ -593,6 +624,14 @@ public struct CatalogDanmakuClient: Sendable {
                 typeCode: Self.text(row["type"]), bangumiID: Self.identifier(row["bangumiId"]))
             return source == .automatic || anime.provider == source || anime.provider == .automatic ? anime : nil
         }
+    }
+
+    /// A search typed by hand: a title that ends in a year and finds nothing is looked up without it (#9590).
+    public func search(typed keyword: String, source: DanmakuProvider = .automatic) async throws -> [CatalogDanmakuAnime] {
+        let found = try await search(keyword, source: source)
+        guard found.isEmpty, let dated = CatalogDanmakuMatcher.trailingYear(keyword) else { return found }
+        try Task.checkCancellation()
+        return try await search(dated.title, source: source)
     }
 
     public func episodes(_ anime: CatalogDanmakuAnime) async throws -> [CatalogDanmakuEpisode] {

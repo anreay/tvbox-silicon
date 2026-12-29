@@ -12,6 +12,7 @@ struct MusicMacMiniPlayer: View {
     @Environment(Store.self) private var store
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var hovering = false
+    @State private var showsSpeed = false
 
     var body: some View {
         let music = store.music
@@ -32,6 +33,22 @@ struct MusicMacMiniPlayer: View {
                 MusicMacProgressLine().padding(.top, 7)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            // A listening chapter's speed, as in the bar's menu (#9382): the mini player is where
+            // a book plays while the main window is away, so the speed belongs here too.
+            if music.offersSpeed {
+                Menu {
+                    MusicSpeedChoices(music: music) { showsSpeed = true }
+                } label: {
+                    Text(MusicListeningSpeed.label(music.audiobookSpeed))
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n.text("Playback Speed"))
+                .accessibilityLabel(L10n.text("Playback Speed"))
+                .popover(isPresented: $showsSpeed) { MusicListeningSpeedControls(music: music).frame(width: 300) }
+            }
             HStack(spacing: 0) {
                 MusicMacButton(symbol: "backward.fill", label: "Previous", size: 13, prominent: true) { music.previous() }
                 MusicMacPlayButton(size: 17, frame: 34)

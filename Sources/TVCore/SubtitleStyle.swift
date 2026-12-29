@@ -50,7 +50,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
     }
 
     public enum TextColor: String, Codable, CaseIterable, Sendable {
-        case white, yellow, cyan, green, pink
+        case white, yellow, cyan, green, pink, darkGray
         /// Red, green and blue from 0 to 1.
         public var rgb: (red: Double, green: Double, blue: Double) {
             switch self {
@@ -59,6 +59,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
             case .cyan: (0.45, 0.88, 1)
             case .green: (0.55, 0.95, 0.55)
             case .pink: (1, 0.62, 0.8)
+            case .darkGray: (0.3, 0.3, 0.3)
             }
         }
         public var title: String {
@@ -68,6 +69,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
             case .cyan: L10n.text("Cyan")
             case .green: L10n.text("Green")
             case .pink: L10n.text("Pink")
+            case .darkGray: L10n.text("Dark Gray")
             }
         }
     }
@@ -163,6 +165,10 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
     /// The script the lines are shown in (#2725): a Simplified Chinese subtitle can be read in Traditional characters,
     /// and the other way round. Converted after `lines(_:)` has broken the cues up, by `NovelScript`'s own transform.
     public var script = NovelScript.original
+    /// Secondary only (#10246): sit right beside the primary lines instead of in its own band, so a
+    /// two-line primary and a two-line secondary read as one block with no gap to cross. Off keeps the
+    /// place chosen for it. Plain lines only: ASS keeps its authored place.
+    public var followsPrimary = false
 
     public init() {}
 
@@ -173,12 +179,16 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
     public static let hdrBrightnesses: ClosedRange<Double> = 1...4
 
     public var foregroundRGBA: RGBA {
-        let (red, green, blue) = color.rgb
-        return customColor?.clamped ?? RGBA(red: red, green: green, blue: blue)
+        get {
+            let (red, green, blue) = color.rgb
+            return customColor?.clamped ?? RGBA(red: red, green: green, blue: blue)
+        }
+        set { customColor = newValue }
     }
 
     public var backgroundRGBA: RGBA {
-        backgroundColor?.clamped ?? RGBA(red: 0, green: 0, blue: 0, alpha: backdrop.opacity)
+        get { backgroundColor?.clamped ?? RGBA(red: 0, green: 0, blue: 0, alpha: backdrop.opacity) }
+        set { backgroundColor = newValue }
     }
 
     /// Plain text has no retained source typography; switching custom styling off restores its standard appearance.
@@ -272,7 +282,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case x, y, size, font, bold, italic, color, edge, backdrop, script, positionWasChosen
         case opacity, usesCustomStyle, customColor, backgroundColor, outlineColor, shadowColor, outlineWidth, shadowRadius, correctsPGSAspectRatio
-        case hdrEnabled, hdrBrightness
+        case hdrEnabled, hdrBrightness, followsPrimary
     }
 
     /// Fields a newer or older app didn't save keep their standard values, and unknown choices fall back to them.
@@ -302,6 +312,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
         hdrBrightness = (try? container.decodeIfPresent(Double.self, forKey: .hdrBrightness)) ?? standard.hdrBrightness
         // Saved before #2725, so the key is missing: the subtitle keeps the script it arrived in.
         script = (try? container.decodeIfPresent(NovelScript.self, forKey: .script)) ?? standard.script
+        followsPrimary = (try? container.decodeIfPresent(Bool.self, forKey: .followsPrimary)) ?? false
     }
 }
 

@@ -3,7 +3,7 @@ import Observation
 
 /// One shelf on the Music page with nothing searched, as Discover has for video: charts, playlists or
 /// albums. Shelves with the same `id` from different catalogs show as one row, their items taking turns.
-public struct MusicBrowseSection: Identifiable, Hashable, Sendable {
+public struct MusicBrowseSection: Identifiable, Hashable, Codable, Sendable {
     public var id: String
     public var title: String
     public var collections: [MusicCollection]
@@ -31,6 +31,56 @@ public enum MusicBrowse {
     public static let charts = "charts", playlists = "playlists", albums = "albums", moreCharts = "moreCharts"
     /// Items a catalog puts on one shelf.
     static let shelfSize = 30
+    public static let shelfOrderKey = "music.home.shelfOrder"
+    public static let shelfStyleKey = "music.home.shelfStyle"
+
+    /// The existing Music page shelf is the default, so listeners who haven't chosen keep the same layout.
+    public enum ShelfStyle: String, CaseIterable, Sendable {
+        case thumbnails, list
+
+        public static let standard = ShelfStyle.thumbnails
+        public static func stored(_ raw: String?) -> ShelfStyle { raw.flatMap(ShelfStyle.init(rawValue:)) ?? standard }
+    }
+
+    /// Orders the currently available shelves; new shelves retain their source-defined position.
+    public static func ordered(_ sections: [MusicBrowseSection], saved: String) -> [MusicBrowseSection] {
+        let defaults = sections.map(\.id)
+        let ids = RowOrder.arrange(shelfOrder(saved), defaults: defaults)
+        let byID = Dictionary(sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { byID[$0] }
+    }
+
+    /// Saves a reordered set of visible shelves without discarding IDs that are temporarily unavailable or hidden.
+    public static func storingShelfOrder(_ ids: [String], preserving saved: String) -> String {
+        var unique = Set<String>()
+        let current = ids.filter { unique.insert($0).inserted }
+        let available = Set(current)
+        var priorSeen = Set<String>()
+        let prior = shelfOrder(saved).filter { priorSeen.insert($0).inserted }
+        var prefix: [String] = []
+        var after: [String: [String]] = [:]
+        var predecessor: String?
+        for id in prior {
+            if available.contains(id) {
+                predecessor = id
+            } else if let predecessor {
+                after[predecessor, default: []].append(id)
+            } else {
+                prefix.append(id)
+            }
+        }
+        var result = prefix
+        for id in current {
+            result.append(id)
+            result.append(contentsOf: after[id] ?? [])
+        }
+        guard let data = try? JSONEncoder().encode(result) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func shelfOrder(_ saved: String) -> [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(saved.utf8))) ?? []
+    }
 
     static func title(_ id: String) -> String {
         switch id {
@@ -39,6 +89,36 @@ public enum MusicBrowse {
         case albums: L10n.text("New Albums")
         default: L10n.text("More Charts")
         }
+    }
+
+    /// A shelf the listener hid from the Music page (#6866): with music sources multiplying, a shelf they never open can
+    /// be put away from its heading's menu. Its title is kept to name it in Edit Layout, which brings it back.
+    public struct HiddenShelf: Codable, Hashable, Identifiable, Sendable {
+        public var id: String
+        public var title: String
+        public init(id: String, title: String) { self.id = id; self.title = title }
+    }
+    /// JSON, as a source's own category IDs are part of its shelves' and can hold any character.
+    public static let hiddenShelvesKey = "music.home.hiddenShelves"
+    public static func hiddenShelves(_ saved: String) -> [HiddenShelf] {
+        saved.isEmpty ? [] : (try? JSONDecoder().decode([HiddenShelf].self, from: Data(saved.utf8))) ?? []
+    }
+    public static func hidingShelf(_ section: MusicBrowseSection, in saved: String) -> String {
+        let hidden = hiddenShelves(saved)
+        return hidden.contains { $0.id == section.id } ? saved : stored(hidden + [HiddenShelf(id: section.id, title: section.title)])
+    }
+    public static func showingShelf(_ id: String, in saved: String) -> String {
+        stored(hiddenShelves(saved).filter { $0.id != id })
+    }
+    public static func shown(_ sections: [MusicBrowseSection], hidden saved: String) -> [MusicBrowseSection] {
+        let hidden = Set(hiddenShelves(saved).map(\.id))
+        return hidden.isEmpty ? sections : sections.filter { !hidden.contains($0.id) }
+    }
+    private static func stored(_ hidden: [HiddenShelf]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard !hidden.isEmpty, let data = try? encoder.encode(hidden) else { return "" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// One row per shelf ID, in the order the sources first list them. A shelf several sources share
@@ -52,7 +132,7 @@ public enum MusicBrowse {
                 parts[section.id, default: []].append(section)
             }
         }
-        return order.compactMap { id in
+        let merged: [MusicBrowseSection] = order.compactMap { id in
             guard let shelves = parts[id], let first = shelves.first else { return nil }
             var seen = Set<String>(), items: [MusicCollection] = []
             for index in 0..<(shelves.map(\.collections.count).max() ?? 0) {
@@ -63,12 +143,22 @@ public enum MusicBrowse {
             }
             return MusicBrowseSection(id: id, title: first.title, collections: items)
         }
+        // A source's recommended shelf and its first chart shelf can hold the very same lists under different
+        // shelf IDs, so the Music page showed the row twice (#8361, #6099). A later shelf whose lists all
+        // already show on an earlier one adds nothing and is dropped; one with anything of its own stays.
+        var shown: [Set<String>] = []
+        return merged.filter { section in
+            let ids = Set(section.collections.map(\.id))
+            defer { shown.append(ids) }
+            return !shown.contains { ids.isSubset(of: $0) }
+        }
     }
 }
 
 /// The shelves, fetched when the Music page first shows with nothing searched and kept for the session.
 /// A catalog that failed is asked again the next time the page shows; all of them after a few hours,
-/// since charts change daily. Each catalog's shelves show as soon as it answers.
+/// since charts change daily. Each catalog's shelves show as soon as it answers. A home's shelves are also kept on the
+/// device (`keptAs`), so the page has them at once after a restart (#2121).
 @MainActor @Observable public final class MusicBrowseModel {
     public private(set) var sections: [MusicBrowseSection] = []
     public private(set) var loading = false
@@ -81,9 +171,33 @@ public enum MusicBrowse {
     private var answers: [Int: [MusicBrowseSection]] = [:]
     private var loadedAt: Date?
     static let lifetime: TimeInterval = 6 * 60 * 60
+    private let keptAs: String?
+    private let cache: AnswerCache
+    private let changedAt: Date?
+    /// The kept shelves have been looked for.
+    private var restored = false
 
-    public init(sources: [any MusicBrowseSource]? = nil) {
+    /// `keptAs`: the key one source's shelves are kept under; nil keeps them for the session only. `changedAt`: when
+    /// what the source lists last changed; shelves kept from before that show only until new ones arrive.
+    public init(sources: [any MusicBrowseSource]? = nil, keptAs: String? = nil, changedAt: Date? = nil, cache: AnswerCache = .shared) {
         self.sources = sources ?? Self.defaultSources()
+        self.keptAs = self.sources.count == 1 ? keptAs : nil
+        self.changedAt = changedAt
+        self.cache = cache
+    }
+
+    /// Shows the shelves kept from an earlier run. Their age counts as if they had been fetched in this one: past
+    /// `lifetime` they show while new ones are asked for.
+    private func restore() async {
+        guard !restored, let keptAs else { return }
+        restored = true
+        let cache = cache
+        guard let kept = await Task.detached(priority: .userInitiated, operation: { cache.kept([MusicBrowseSection].self, for: keptAs) }).value,
+              !kept.value.isEmpty, answers[0] == nil else { return }
+        answers[0] = kept.value
+        sections = MusicBrowse.merge([kept.value])
+        loadedAt = changedAt.map { $0 >= kept.fetched } == true ? .distantPast : kept.fetched
+        loaded = true
     }
 
     public nonisolated static func defaultSources(transport: MusicTransport = URLSessionMusicTransport()) -> [any MusicBrowseSource] {
@@ -94,6 +208,9 @@ public enum MusicBrowse {
     /// until their catalog answers anew.
     public func load(refresh: Bool = false, now: Date = Date()) async {
         guard !loading else { return }
+        loading = true
+        await restore()
+        loading = false
         let stale = refresh || loadedAt.map { now.timeIntervalSince($0) > Self.lifetime } == true
         let wanted = sources.indices.filter { stale || answers[$0] == nil }
         guard !wanted.isEmpty else { loaded = true; return }
@@ -108,6 +225,10 @@ public enum MusicBrowse {
             for await (index, answer) in group {
                 guard let answer, !answer.isEmpty || sources[index].mayBeEmpty else { failed = true; continue }
                 answers[index] = answer
+                if let keptAs, !answer.isEmpty {
+                    let cache = cache
+                    Task.detached(priority: .utility) { cache.store(answer, for: keptAs, fetched: now) }
+                }
                 sections = MusicBrowse.merge(sources.indices.compactMap { answers[$0] })
             }
         }

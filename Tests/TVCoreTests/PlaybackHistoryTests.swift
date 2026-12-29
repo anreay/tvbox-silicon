@@ -50,6 +50,10 @@ private func historyContext(video: String = "series", episode: String = "1", sou
     let original = Episode(id: "9", name: "Episode 1", address: "fresh-1", flag: "line")
     #expect(context.episode(in: [next, original])?.address == "fresh-1")
     #expect(context.episode(in: [next]) == nil)
+    // A server's version that now has its size after its name (#10533), by its id only.
+    let sized = Episode(id: context.episodeID, name: "Episode 1 [2.1 GB]", address: "fresh-1", flag: "line")
+    #expect(context.episode(in: [next, sized]) == sized)
+    #expect(context.episode(in: [Episode(id: "9", name: "Episode 1 [2.1 GB]", address: "fresh-1", flag: "line")]) == nil)
     #expect(context.episode(in: [Episode(id: "1", name: "Episode 1", address: "different-line", flag: "other")]) == nil)
     #expect(context.episode(in: [original, Episode(id: "10", name: "Episode 1", address: "ambiguous", flag: "line")]) == nil)
     // The details page opens on the line watched last even when it isn't the first line (#362).
@@ -217,6 +221,25 @@ private func historyContext(video: String = "series", episode: String = "1", sou
     #expect(second.playerTitle(linesNamedAfterFirstEpisode: []) == second.displayName)
 }
 
+@Test func shownTitleFollowsTheSeasonLineBeingWatched() {
+    func context(video: String, flag: String) -> PlaybackHistoryContext {
+        PlaybackHistoryContext(origin: URL(string: "https://example.com/sub.json")!, sourceKey: "source", sourceName: "Movies",
+            videoID: "v", videoName: video, episodeID: "e", episodeName: "第2集", episodeFlag: flag)
+    }
+    // One video holding every season as lines (#9058): watching the 第3季 line of a title saved as 第二季
+    // shows 第三季 in Watch Now, history and the player, while the saved name and identity stay.
+    let watching = context(video: "持械入宋：第二季", flag: "第3季")
+    #expect(watching.displayVideoName == "持械入宋：第三季")
+    #expect(watching.displayName == "持械入宋：第三季 · 第2集")
+    #expect(watching.videoName == "持械入宋：第二季")
+    #expect(watching.titleKey == context(video: "持械入宋：第二季", flag: "第2季").titleKey)
+    // The same season, a line naming no season, and a title naming none are all left as saved.
+    #expect(context(video: "持械入宋：第二季", flag: "第2季").displayVideoName == "持械入宋：第二季")
+    #expect(context(video: "持械入宋：第二季", flag: "4K线").displayVideoName == "持械入宋：第二季")
+    #expect(context(video: "持械入宋", flag: "第3季").displayVideoName == "持械入宋")
+    #expect(context(video: "The Bear S2", flag: "Season 3").displayVideoName == "The Bear S3")
+}
+
 @Test func anEpisodePickedFromAListResumesWhereItStopped() {
     let entry = PlaybackHistoryEntry(context: historyContext(episode: "2"), position: 163, duration: 327,
                                      updatedAt: Date(timeIntervalSince1970: 0))
@@ -249,6 +272,21 @@ private func historyContext(video: String = "series", episode: String = "1", sou
     // Half watched: Continue picks that episode up. Finished: the next one on its line, not the first (#593).
     #expect(entry("2", at: 163).continuation(in: episodes) == watched)
     #expect(entry("2", at: 327).continuation(in: episodes) == next)
+    // #10620: stopped in the credits of a 24:30 episode (22:48, the reporter's own record) is
+    // finished, though `completed` is not; stopped well before them, or near the end of a short
+    // video, is not.
+    func long(_ position: Double, of duration: Double) -> PlaybackHistoryEntry {
+        PlaybackHistoryEntry(context: historyContext(episode: "2"), position: position, duration: duration,
+                             updatedAt: Date(timeIntervalSince1970: 0))
+    }
+    #expect(!long(1368, of: 1470).completed && long(1368, of: 1470).finished())
+    #expect(long(1368, of: 1470).continuation(in: episodes) == next)
+    #expect(!long(1200, of: 1470).finished())
+    #expect(!long(200, of: 327).finished())
+    // A marked outro is taken at its word; a marked scene after the credits still has to be watched.
+    let outro = EpisodeSkipSettings(outroLength: 180)
+    #expect(long(1300, of: 1470).finished(outro: outro))
+    #expect(!long(1300, of: 1470).finished(outro: EpisodeSkipSettings(outroLength: 180, outroTail: 60)))
     // The line's last episode finished, or the episode gone from the details: Play starts the line instead.
     #expect(entry("3", at: 327).continuation(in: episodes) == nil)
     #expect(entry("2", at: 163).continuation(in: [first, next]) == nil)
@@ -560,6 +598,43 @@ private func historyContext(video: String = "series", episode: String = "1", sou
     #expect(history.entries.map(\.context.videoID) == ["w"])
 }
 
+/// #9821: Continue Playing looks the source up again. A line synced from another device can keep
+/// that device's subscription address while this device has the same source under its own.
+@Test func historyFindsTheSourceWhenTheSubscriptionAddressDiffers() throws {
+    let here = URL(string: "https://example.com/sub.json")!
+    let there = URL(string: "http://192.168.31.6:8899/sub.json")!
+    let document: [String: Any] = ["sites": [
+        ["key": "hongguo", "name": "红果短剧", "type": 3, "api": "https://hongguo.example/api"],
+        ["key": "other", "name": "Other", "type": 1, "api": "https://other.example/api"],
+    ]]
+    let local = try Subscription.parse(JSONSerialization.data(withJSONObject: document), origin: here)
+    let merged = try #require(Subscription.merge([local]))
+    func context(origin: URL, source: String, name: String) -> PlaybackHistoryContext {
+        PlaybackHistoryContext(origin: origin, sourceKey: source, sourceName: name, videoID: "show", videoName: "Show",
+                               episodeID: "75", episodeName: "第75集", episodeFlag: "line")
+    }
+    #expect(merged.site(forHistory: context(origin: here, source: "hongguo", name: "红果短剧"))?.sourceKey == "hongguo")
+    #expect(merged.site(forHistory: context(origin: there, source: "hongguo", name: "红果短剧"))?.origin(or: merged.origin) == here)
+    #expect(merged.site(forHistory: context(origin: there, source: "missing", name: "红果短剧")) == nil)
+    // Another subscription's source that happens to use the key isn't it.
+    #expect(merged.site(forHistory: context(origin: there, source: "hongguo", name: "Something Else")) == nil)
+    #expect(merged.sourcesByKeyAndName[Subscription.historySource(key: "hongguo", name: "红果短剧")] == 1)
+
+    // Two subscriptions still offer the same key under different names: the saved name picks one.
+    let first = URL(string: "https://one.example/a.json")!
+    let second = URL(string: "https://two.example/b.json")!
+    let a = try Subscription.parse(JSONSerialization.data(withJSONObject: ["sites": [
+        ["key": "vod", "name": "Alpha", "type": 1, "api": "https://alpha.example/api"],
+    ]]), origin: first)
+    let b = try Subscription.parse(JSONSerialization.data(withJSONObject: ["sites": [
+        ["key": "vod", "name": "Beta", "type": 1, "api": "https://beta.example/api"],
+    ]]), origin: second)
+    let both = try #require(Subscription.merge([a, b]))
+    #expect(both.sites.map(\.sourceKey) == ["vod", "vod"])
+    #expect(both.site(forHistory: context(origin: there, source: "vod", name: "Beta"))?.name == "Beta")
+    #expect(both.site(forHistory: context(origin: there, source: "vod", name: "Gone")) == nil)
+}
+
 @Test @MainActor func markingAnEpisodeWatchedFinishesItWhereTheTitleIs() async throws {
     let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
     defer { try? FileManager.default.removeItem(at: file) }
@@ -710,4 +785,42 @@ private func historyContext(video: String = "series", episode: String = "1", sou
     #expect(WatchNowQueue.continueWatching(all).count == 7)
     #expect(WatchNowQueue.upNext(all).map(\.context.episodeID) == ["1", "2", "3", "4", "5"])
     #expect(WatchNowQueue.upNext(all, limit: 2).map(\.context.episodeID) == ["1", "2"])
+}
+
+/// Medium is the grid Playback History always had; Large and Small each change how many posters fit on an iPhone (#6227).
+@Test func historyPosterSizesFitDifferentCounts() {
+    /// Posters to a row, as an adaptive grid fits them: the page's width less its gutters, with the grid's gap.
+    func perRow(_ size: HistoryPosterSize, page: Double, gutter: Double, gap: Double, standard: Double) -> Int {
+        Int((page - gutter * 2 + gap) / (size.minimumWidth(standard: standard) + gap))
+    }
+    #expect(HistoryPosterSize.medium.minimumWidth(standard: 104) == 104)
+    #expect(HistoryPosterSize.medium.minimumWidth(standard: 174) == 174)
+    for phone in [375.0, 393, 402, 440] {
+        #expect(HistoryPosterSize.allCases.map { perRow($0, page: phone, gutter: 16, gap: 10, standard: 104) } == [2, 3, 4])
+    }
+    let mac = HistoryPosterSize.allCases.map { perRow($0, page: 1240, gutter: 24, gap: 18, standard: 174) }
+    #expect(mac == [4, 6, 8])
+    #expect(HistoryPosterSize(rawValue: "huge") == nil)
+}
+
+@Test @MainActor func aFailedHistorySaveIsLoggedOnceWithoutPathOrTitle() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "history-log-" + UUID().uuidString)
+    let logs = FileManager.default.temporaryDirectory.appending(path: "history-logs-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory); try? FileManager.default.removeItem(at: logs) }
+    let log = Diagnostics(directory: logs)
+    // A file where the history's folder should be: nothing can be saved in it.
+    try Data("x".utf8).write(to: directory)
+    let history = PlaybackHistory(file: directory.appending(path: "history.json"), log: log)
+    let source = "log-" + UUID().uuidString
+    history.record(historyContext(source: source), position: 10, duration: 100)
+    #expect(await history.flushPersistence() == false)
+    history.record(historyContext(source: source), position: 20, duration: 100)
+    #expect(await history.flushPersistence() == false)
+    try FileManager.default.removeItem(at: directory)
+    #expect(await history.flushPersistence())
+    let lines = await log.snapshot().entries.filter { $0.category == "history" }
+    #expect(lines.filter { $0.level == .error }.count == 1)
+    #expect(lines.contains { $0.message.hasPrefix("save failed to=file entries=1: ") })
+    #expect(lines.contains { $0.message == "saved again entries=1" })
+    #expect(!lines.contains { $0.message.contains(directory.lastPathComponent) || $0.message.contains("Series") || $0.message.contains(source) })
 }

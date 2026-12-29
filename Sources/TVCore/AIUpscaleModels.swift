@@ -37,7 +37,8 @@ public enum AIUpscaleUse: Sendable { case pages, video }
 
 /// Where the upscalers' models come from and where they are kept. The CDN lists them in `models.json`: each model is one
 /// Anime4K weights file (`.a4k`, a few KB), or the files of a Core ML package (Waifu2x, about 1 MB) that is compiled
-/// on the device once downloaded. Every file is checked against the SHA-256 the list gives.
+/// on the device once downloaded. Every file is checked against the SHA-256 the list gives. AI Coloring's network
+/// (`MangaColorModel`, `.onnx`) is listed too: Hugging Face, where its maker publishes it, is blocked in mainland China.
 @MainActor @Observable public final class AIUpscaleModels {
     public static let shared = AIUpscaleModels()
     public nonisolated static let catalogURL = URL(string: "https://download.getmegaportal.com/yingxia/models/v1/models.json")!
@@ -56,12 +57,12 @@ public enum AIUpscaleUse: Sendable { case pages, video }
     @ObservationIgnored private var catalog: Catalog?
 
     nonisolated static var folder: URL {
-        URL.applicationSupportDirectory.appending(path: "AIUpscale", directoryHint: .isDirectory)
+        URL.keptFiles.appending(path: "AIUpscale", directoryHint: .isDirectory)
     }
 
     /// Where a downloaded model is: an `.a4k` file or a compiled `.mlmodelc` folder; nil until downloaded.
     public nonisolated static func installed(_ id: String) -> URL? {
-        for name in [id + ".a4k", id + ".mlmodelc"] {
+        for name in [id + ".a4k", id + ".mlmodelc", id + ".onnx"] {
             let url = folder.appending(path: name)
             if FileManager.default.fileExists(atPath: url.path) { return url }
         }
@@ -106,8 +107,7 @@ public enum AIUpscaleUse: Sendable { case pages, video }
         }
         states[id] = .downloading(0)
         let task = Task { () throws -> URL in
-            let catalog = try await self.loadCatalog()
-            guard let model = catalog.models.first(where: { $0.id == id }) else { throw AIUpscaleError.unknownModel(id) }
+            guard let model = try await self.loadCatalog().models.first(where: { $0.id == id }) else { throw AIUpscaleError.unknownModel(id) }
             return try await Self.download(model) { done in
                 Task { @MainActor in if case .downloading = self.states[id] { self.states[id] = .downloading(done) } }
             }
@@ -118,12 +118,65 @@ public enum AIUpscaleUse: Sendable { case pages, video }
             let url = try await task.value
             states[id] = .ready
             return url
+        } catch where task.isCancelled {
+            // Stopped in Settings, not failed: it can be asked for again.
+            states[id] = .missing
+            throw CancellationError()
         } catch {
             // In words for the reader's banner and Settings; the log has the type.
             states[id] = .failed(error.localizedDescription)
             Diagnostics.shared.record(.warning, "upscale", "\(id) not downloaded: \(Diagnostics.describe(error))")
             throw error
         }
+    }
+
+    /// Stops downloading `ids`; what they were for asks again when next used.
+    public func cancel(_ ids: [String]) {
+        for id in ids { tasks[id]?.cancel() }
+    }
+
+    /// Deletes the downloaded models whose names start with `family`, with the files that came beside them
+    /// (Settings › AI Models).
+    public func remove(family: String) {
+        cancel(tasks.keys.filter { $0.hasPrefix(family) })
+        for url in Self.files(family: family) { try? FileManager.default.removeItem(at: url) }
+        for id in states.keys where id.hasPrefix(family) { states[id] = .missing }
+    }
+
+    /// Bytes the downloaded models whose names start with `family` take.
+    public nonisolated static func size(family: String) -> Int64 { files(family: family).reduce(0) { $0 + bytes(at: $1) } }
+
+    /// Everything in the folder that belongs to `family`: a model's other files are named after it.
+    nonisolated static func files(family: String, in folder: URL = AIUpscaleModels.folder) -> [URL] {
+        guard !family.isEmpty else { return [] }
+        return ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(family) }
+    }
+
+    private nonisolated static func bytes(at url: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .isDirectoryKey]
+        guard let values = try? url.resourceValues(forKeys: keys), values.isDirectory == true else {
+            return Int64((try? url.resourceValues(forKeys: keys).fileSize) ?? 0)
+        }
+        guard let inside = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in inside { total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        return total
+    }
+
+    /// What each listed model downloads, once the list has been read.
+    public private(set) var downloadSizes: [String: Int64] = [:]
+
+    /// What downloading the ones of `ids` that aren't here takes; nil until the list has been read.
+    public func downloadSize(of ids: [String]) -> Int64? {
+        let missing = ids.filter { Self.installed($0) == nil }
+        let known = missing.compactMap { downloadSizes[$0] }
+        return known.count == missing.count && !missing.isEmpty ? known.reduce(0, +) : nil
+    }
+
+    /// Reads the list for the sizes, to show before downloading.
+    public func loadSizes() async {
+        guard downloadSizes.isEmpty, let models = try? await loadCatalog().models else { return }
+        downloadSizes = Dictionary(models.map { ($0.id, $0.files.reduce(Int64(0)) { $0 + Int64($1.size) }) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// Deletes every downloaded model (Settings › Storage).
@@ -195,7 +248,8 @@ public enum AIUpscaleUse: Sendable { case pages, video }
             // Never from the URL cache: the files are served as immutable, so a copy cached before a model was replaced
             // would fail its digest for good.
             let (temporary, response) = try await URLSession.shared.download(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
-                                                                                         timeoutInterval: 60))
+                                                                                         timeoutInterval: 60),
+                                                                              delegate: Progress { [done] part in progress((Double(done) + part * Double(file.size)) / Double(total)) })
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AIUpscaleError.download(file.name) }
             let data = try Data(contentsOf: temporary)
             try? manager.removeItem(at: temporary)
@@ -219,6 +273,18 @@ public enum AIUpscaleUse: Sendable { case pages, video }
             progress(Double(done) / Double(total))
         }
         switch model.kind {
+        case "onnx":
+            guard let file = model.files.first else { throw AIUpscaleError.corrupt(model.id) }
+            // Its other files first, under their own names beside it: the network being here means they are too.
+            for file in model.files.dropFirst() {
+                let target = folder.appending(path: file.name)
+                try? manager.removeItem(at: target)
+                try manager.moveItem(at: staging.appending(path: file.name), to: target)
+            }
+            let target = folder.appending(path: model.id + ".onnx")
+            try? manager.removeItem(at: target)
+            try manager.moveItem(at: staging.appending(path: file.name), to: target)
+            return target
         case "anime4k":
             guard let file = model.files.first else { throw AIUpscaleError.corrupt(model.id) }
             let target = folder.appending(path: model.id + ".a4k")
@@ -243,6 +309,16 @@ public enum AIUpscaleUse: Sendable { case pages, video }
         default:
             throw AIUpscaleError.unknownModel(model.id)
         }
+    }
+}
+
+/// How far one file has got: a large model would otherwise stand at 0% until it was here.
+private final class Progress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let report: @Sendable (Double) -> Void
+    private var watch: NSKeyValueObservation?
+    init(_ report: @escaping @Sendable (Double) -> Void) { self.report = report }
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        watch = task.progress.observe(\.fractionCompleted) { [report] progress, _ in report(progress.fractionCompleted) }
     }
 }
 

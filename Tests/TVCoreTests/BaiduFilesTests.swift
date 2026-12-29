@@ -278,3 +278,20 @@ final class BaiduRedirectStub: URLProtocol, @unchecked Sendable {
     }
     override func stopLoading() {}
 }
+
+/// The viewer's quality cap (#1527): the copy asked for starts at the cap and falls back below it.
+@Test func baiduQualityCap() {
+    #expect(BaiduFiles.qualities(cap: nil) == BaiduFiles.qualities)
+    #expect(BaiduFiles.qualities(cap: "720") == ["M3U8_AUTO_720", "M3U8_AUTO_480"])
+    #expect(BaiduFiles.qualities(cap: "480") == ["M3U8_AUTO_480"])
+    #expect(BaiduFiles.qualities(cap: "4k") == BaiduFiles.qualities)
+}
+
+/// The largest preview, at the size asked for; none for a file Baidu makes no preview of (#10347).
+@Test func baiduPicturePreviewIsTheLargestOne() {
+    let base = "https://thumbnail0.baidupcs.com/thumbnail/abc?fid=1-2-3&sign=x"
+    let item: [String: Any] = ["thumbs": ["icon": base + "&size=c60_u60", "url1": base + "&size=c140_u90", "url3": base + "&size=c850_u580&quality=100"]]
+    #expect(BaiduFiles.picture(item)?.absoluteString == base + "&size=c1600_u1600&quality=100")
+    #expect(BaiduFiles.picture(["thumbs": ["icon": base]]) == nil)
+    #expect(BaiduFiles.picture([:]) == nil)
+}

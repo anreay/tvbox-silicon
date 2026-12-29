@@ -175,6 +175,8 @@ struct PlayOnButton: View {
     let channel: Channel
     let session: PlaybackSession
     let browser: PlayOnBrowser
+    /// The AirPlay picker is presenting (true) or done (false): the player holds its controls meanwhile.
+    var hold: (Bool) -> Void = { _ in }
     /// The receiver took it: the name it goes by.
     let sent: (String) -> Void
     @Environment(Store.self) private var store
@@ -194,17 +196,18 @@ struct PlayOnButton: View {
                     }
                 }
             }
-            // TVs and boxes that take DLNA casts (#749).
-            if !cast.devices.isEmpty {
-                Section(L10n.text("TVs (DLNA)")) {
-                    ForEach(cast.devices) { device in
-                        Button { send(to: device) } label: { Label(device.name, menuIcon: "tv") }
-                    }
-                    Button { cast.refresh(force: true) } label: {
-                        Label(cast.searching ? L10n.text("Searching for TVs…") : L10n.text("Search for TVs Again"), menuIcon: "arrow.clockwise")
-                    }
-                    .disabled(cast.searching)
+            // TVs and boxes that take DLNA casts (#749). The section stays when the first search found none —
+            // a TV that was off, or slower than the search — so searching again is still offered instead of
+            // the menu holding AirPlay alone, with no way back for ten minutes (#10082).
+            Section(L10n.text("TVs (DLNA)")) {
+                ForEach(cast.devices) { device in
+                    Button { send(to: device) } label: { Label(device.name, menuIcon: "tv") }
                 }
+                Button { cast.refresh(force: true) } label: {
+                    Label(cast.searching ? L10n.text("Searching for TVs…") : L10n.text("Search for TVs Again"), menuIcon: "arrow.clockwise")
+                }
+                .disabled(cast.searching)
+                .accessibilityIdentifier("player.playOn.searchTVs")
             }
             #if os(iOS)
             Section {
@@ -229,7 +232,7 @@ struct PlayOnButton: View {
         }
         #if os(iOS)
         // The picker AirPlay opens from, and where an iPad's popover points; all but invisible, not hidden.
-        .background { AirPlayPickerView(picker: airPlay).opacity(0.02).allowsHitTesting(false) }
+        .background { AirPlayPickerView(picker: airPlay, presenting: hold).opacity(0.02).allowsHitTesting(false) }
         #endif
         #if os(macOS)
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
@@ -290,16 +293,22 @@ struct PlayOnButton: View {
     /// Casts to a DLNA TV from where it plays here, then pauses here (#749).
     private func send(to device: DLNADevice) {
         let playing = session.castChannel ?? channel
-        let position = session.isLive ? nil : session.currentSeconds
+        let position = session.castPosition
         // The show and the episode, unless the episode's name already says which show.
         let show = store.catalog(for: channel)?.video.name ?? ""
         let title = show.isEmpty || playing.name.contains(show) ? (playing.name.isEmpty ? show : playing.name)
             : playing.name.isEmpty ? show : show + " · " + playing.name
         sending = device.name
+        let session = self.session
         Task {
             defer { sending = nil }
             do {
-                try await cast.cast(playing, title: title, from: position, to: device)
+                // The TV's place goes to the session that sent it, as local playback's does (#10755).
+                try await cast.cast(playing, title: title, from: position, to: device) { position, duration, paused, final in
+                    // Another video may have opened here by the time the cast ends: the TV's place isn't that one's.
+                    guard session.castChannel?.id == playing.id else { return }
+                    session.castProgress(position: position, duration: duration, paused: paused, final: final)
+                }
                 sent(device.name)
             } catch is CancellationError {
                 // Another cast, Play Here or the player closing called this one off: nothing went wrong.
@@ -311,7 +320,7 @@ struct PlayOnButton: View {
     }
 
     private func send(to receiver: PlayOnBrowser.Receiver) {
-        let position = session.isLive ? nil : session.currentSeconds
+        let position = session.castPosition
         let request = PlayOn.Request(sender: PlayOnDevice.name, channel: channel, position: position,
                                      video: store.catalog(for: channel)?.video)
         sending = receiver.name
@@ -341,12 +350,21 @@ extension Font {
     static let airPlayGlyph = playerGlyph
 }
 
-@MainActor final class AirPlayPicker {
+@MainActor final class AirPlayPicker: NSObject, @preconcurrency AVRoutePickerViewDelegate {
     fileprivate let view: AVRoutePickerView = {
         let view = AVRoutePickerView()
         view.prioritizesVideoDevices = true
         return view
     }()
+    var presenting: (Bool) -> Void = { _ in }
+
+    override init() {
+        super.init()
+        view.delegate = self
+    }
+
+    func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) { presenting(true) }
+    func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) { presenting(false) }
 
     func present() {
         func button(in view: UIView) -> UIButton? { view as? UIButton ?? view.subviews.lazy.compactMap(button).first }
@@ -356,8 +374,9 @@ extension Font {
 
 struct AirPlayPickerView: UIViewRepresentable {
     let picker: AirPlayPicker
+    var presenting: (Bool) -> Void = { _ in }
     func makeUIView(context: Context) -> AVRoutePickerView { picker.view }
-    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+    func updateUIView(_ view: AVRoutePickerView, context: Context) { picker.presenting = presenting }
 }
 #endif
 

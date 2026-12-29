@@ -267,7 +267,7 @@ struct FestivalPage: View {
         #if os(iOS)
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #endif
         // The hero runs under the status and navigation bars, as Discover's does.
         .ignoresSafeArea(edges: .top)
@@ -500,7 +500,7 @@ private struct FestivalOfferRow: View {
             } else {
                 Button(L10n.text("Add")) { Task { await add() } }
                     #if !os(tvOS)
-                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                    .prominentButton().buttonBorderShape(.capsule)
                     #endif
                     .accessibilityIdentifier("festival.offer.add")
             }

@@ -98,17 +98,21 @@ struct NovelChapterList: View {
     let current: Int?
     var colors: NovelListColors = .standard
     let open: (Int) -> Void
-    /// Saves the chapters in `indexes` for offline reading (#1816); nil where the app does not offer it.
-    var download: ((_ indexes: [Int]) async -> Void)? = nil
+    /// Saves the chapters in `indexes` for offline reading (#1816), reporting settled/total as it goes;
+    /// nil where the app does not offer it.
+    var download: ((_ indexes: [Int], _ progress: @escaping @MainActor @Sendable (Int, Int) -> Void) async -> Void)? = nil
 
     @State private var sections: [NovelChapterSection] = []
     @State private var longestNumber = 0
     @State private var query = ""
-    @State private var newestFirst = false
+    /// Kept for every book, as the video page keeps its episode order (#9397).
+    @AppStorage("novelChaptersReversed") private var newestFirst = false
     @State private var scrolled = false
     /// The row of the chapter being read has been on screen: the list opened there (#3997).
     @State private var currentShown = false
     @State private var downloading = false
+    /// Chapters settled and chapters being fetched, while a download runs.
+    @State private var downloadProgress: (Int, Int)?
     /// How many of the book's chapters are saved for reading offline.
     @State private var savedCount = 0
     /// Where the list is and whether it moves, for the fast-scroll handle (#1199). Only the handle reads it: kept as
@@ -372,7 +376,8 @@ struct NovelChapterList: View {
                 }
                 .accessibilityHint(L10n.text("Reverse Order"))
                 if let download {
-                    pill(downloading ? L10n.text("Downloading…") : savedCount > 0 ? L10n.text("Offline: %lld", savedCount) : L10n.text("Download Offline"),
+                    pill(downloading ? downloadProgress.map { L10n.text("Downloading… %@ of %@", "\($0.0)", "\($0.1)") } ?? L10n.text("Downloading…")
+                                      : savedCount > 0 ? L10n.text("Offline: %lld", savedCount) : L10n.text("Download Offline"),
                          symbol: savedCount > 0 && !downloading ? "checkmark.icloud" : "arrow.down.icloud") {
                         downloadChapters(download)
                     }
@@ -400,18 +405,29 @@ struct NovelChapterList: View {
         #endif
     }
 
-    /// Saves the next 50 chapters from the one being read for offline reading (#1816), the already-saved ones skipped,
-    /// then counts again what is saved.
-    private func downloadChapters(_ download: @escaping ([Int]) async -> Void) {
+    /// Saves the next 50 chapters from the one being read for offline reading (#1816) that are not
+    /// saved yet, then counts again what is saved. The already-saved ones are left out of the 50,
+    /// not just skipped inside it: counting them in the window meant a second tap asked for the
+    /// same 50 again and chapter 51 onward could never be reached from here.
+    private func downloadChapters(_ download: @escaping ([Int], @escaping @MainActor @Sendable (Int, Int) -> Void) async -> Void) {
         guard !downloading else { return }
-        let start = max(0, current ?? 0)
-        let indexes = Array(chapters.indices.filter { $0 >= start && !chapters[$0].isVolume }.prefix(50))
-        guard !indexes.isEmpty else { return }
         downloading = true
-        Task {
-            await download(indexes)
+        downloadProgress = nil
+        let start = max(0, current ?? 0)
+        Task { @MainActor in
+            let saved = await NovelBooks.shared.savedIndexes(book, chapters: chapters)
+            let indexes = Array(chapters.indices.filter { $0 >= start && !chapters[$0].isVolume && !saved.contains($0) }.prefix(50))
+            if !indexes.isEmpty {
+                await NovelStore.shared.trackDownload(name: book.name) { report in
+                    await download(indexes) { done, total in
+                        downloadProgress = (done, total)
+                        report(done, total)
+                    }
+                }
+            }
             savedCount = await NovelBooks.shared.savedCount(book, chapters: chapters)
             downloading = false
+            downloadProgress = nil
         }
     }
 
@@ -663,7 +679,8 @@ struct NovelChapterGrid: View {
     @State private var sections: [NovelChapterSection] = []
     @State private var longestNumber = 0
     @State private var query = ""
-    @State private var newestFirst = false
+    /// Kept for every book, as the video page keeps its episode order (#9397).
+    @AppStorage("novelChaptersReversed") private var newestFirst = false
     @State private var searching = false
     @FocusState private var searchFocused: Bool
 
@@ -709,11 +726,13 @@ struct NovelChapterGrid: View {
                                 Rectangle().fill(.primary.opacity(0.12)).frame(height: 0.5)
                             }
                             .foregroundStyle(.secondary)
-                            .padding(.top, 22).padding(.bottom, 6)
+                            .padding(.horizontal, 12).padding(.top, 22).padding(.bottom, 6)
                         }
                     }
                 }
             }
+            // The titles in line with the heading; a cell's plate reaches past them.
+            .padding(.horizontal, -12)
         }
         .task(id: chapters.count) {
             sections = NovelChapterNumbers.sections(chapters)
@@ -727,7 +746,7 @@ struct NovelChapterGrid: View {
 
     private var heading: some View {
         HStack(alignment: .center, spacing: 10) {
-            Text(L10n.text("Chapters")).font(.title3.weight(.bold))
+            Text(L10n.text("Chapters")).font(.system(size: DiscoverLayout.heading, weight: .semibold))
             Text("\(count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
             if count > 1 {
                 Button { withAnimation(.smooth(duration: 0.4)) { newestFirst.toggle() } } label: {
@@ -797,10 +816,11 @@ private struct NovelChapterCell: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 0) {
-                if numberWidth > 0 {
-                    Text(row.number ?? "").font(.callout.monospacedDigit())
+                // A chapter without a number (a notice, a foreword) starts where the numbers do.
+                if numberWidth > 0, let number = row.number {
+                    Text(number).font(.callout.monospacedDigit())
                         .foregroundStyle(isCurrent ? AnyShapeStyle(Brand.onAccent.opacity(0.75)) : AnyShapeStyle(.tertiary))
-                        .frame(width: numberWidth, alignment: .trailing)
+                        .frame(width: numberWidth, alignment: .leading)
                         .padding(.trailing, 12)
                 }
                 Text(ContentText.display(row.title)).font(.body.weight(isCurrent ? .semibold : .regular)).lineLimit(1)
@@ -835,7 +855,8 @@ struct NovelChapterTVGrid: View {
 
     @State private var sections: [NovelChapterSection] = []
     @State private var longestNumber = 0
-    @State private var newestFirst = false
+    /// Kept for every book, as the video page keeps its episode order (#9397).
+    @AppStorage("novelChaptersReversed") private var newestFirst = false
     /// Which hundred chapters show, in the order shown.
     @State private var block = 0
 
@@ -943,9 +964,9 @@ struct NovelChapterTVGrid: View {
         let isCurrent = row.index == current
         let isRead = current.map { row.index < $0 } ?? false
         return HStack(spacing: 0) {
-            if numberWidth > 0 {
-                Text(row.number ?? "").font(.callout.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
-                    .frame(width: numberWidth, alignment: .trailing).padding(.trailing, 20)
+            if numberWidth > 0, let number = row.number {
+                Text(number).font(.callout.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
+                    .frame(width: numberWidth, alignment: .leading).padding(.trailing, 20)
             }
             Text(ContentText.display(row.title)).font(.callout.weight(isCurrent ? .bold : .regular)).lineLimit(1)
                 .foregroundStyle(Color.primary.opacity(isRead && !isCurrent ? 0.5 : 1))
@@ -971,6 +992,8 @@ struct NovelDownloadSheet: View {
     /// empty until then and would count or tick chapters already on disk.
     @State private var offlineLoaded = false
     @State private var downloading = false
+    /// Chapters settled and chapters being fetched, while a download runs.
+    @State private var downloadProgress: (Int, Int)?
 
     @MainActor private var candidates: [NovelChapter] { model.displayChapters.filter { !$0.isVolume } }
     /// The chapters Select All can tick: the candidates not already on disk.
@@ -990,6 +1013,15 @@ struct NovelDownloadSheet: View {
             .overlay { Text(L10n.text("Select Chapters to Download")).font(.headline) }
             .padding(.horizontal, 16).padding(.vertical, 10)
             Divider()
+            if downloading, let downloadProgress, downloadProgress.1 > 0 {
+                VStack(spacing: 4) {
+                    ProgressView(value: Double(downloadProgress.0), total: Double(downloadProgress.1))
+                    Text(L10n.text("Downloading… %@ of %@", "\(downloadProgress.0)", "\(downloadProgress.1)"))
+                        .font(.caption).opacity(0.6)
+                }
+                .padding(.horizontal, 16).padding(.bottom, 8)
+                .accessibilityElement(children: .combine)
+            }
             List(candidates) { chapter in
                 row(chapter)
                     #if !os(tvOS)
@@ -1078,13 +1110,20 @@ struct NovelDownloadSheet: View {
         let indexes = Array(toDownload).sorted()
         guard offlineLoaded, !downloading, !indexes.isEmpty else { return }
         downloading = true
+        downloadProgress = (0, indexes.count)
         let book = model.book, chapters = model.displayChapters
         Task { @MainActor in
-            _ = await NovelBooks.shared.downloadChapters(book, chapters: chapters, indexes)
+            await NovelStore.shared.trackDownload(name: book.name) { report in
+                _ = await NovelBooks.shared.downloadChapters(book, chapters: chapters, indexes) { done, total in
+                    downloadProgress = (done, total)
+                    report(done, total)
+                }
+            }
             let saved = await savedChapters()
             offline = saved
             selected.formIntersection(selectable)
             downloading = false
+            downloadProgress = nil
         }
     }
 }

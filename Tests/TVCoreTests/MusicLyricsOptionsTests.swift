@@ -57,7 +57,8 @@ private let apiTrack = MusicTrack(platform: .netease, songID: "42", title: "Silv
     defaults.set("keep", forKey: "unrelated")
     let custom = MusicLyricsAppearance(font: "kaiti", scale: 1.3, lineSpacing: 1.5,
                                        sungColor: MusicLyricsColor(hex: "#FFD60A"), upcomingColor: MusicLyricsColor(hex: "#FFFFFF80"),
-                                       highlightColor: MusicLyricsColor(hex: "FF453A"), showsNextLine: true, blurStrength: 0)
+                                       highlightColor: MusicLyricsColor(hex: "FF453A"), showsNextLine: true, blurStrength: 0,
+                                       weight: "light", alignment: "center")
     custom.save(defaults)
     #expect(MusicLyricsAppearance.load(defaults) == custom)
     #expect(defaults.string(forKey: MusicLyricsAppearance.sungColorKey) == "#FFD60AFF")
@@ -65,6 +66,13 @@ private let apiTrack = MusicTrack(platform: .netease, songID: "42", title: "Silv
     MusicLyricsAppearance.standard.save(defaults)
     for key in MusicLyricsAppearance.keys { #expect(defaults.object(forKey: key) == nil, "\(key) left behind") }
     #expect(defaults.string(forKey: "unrelated") == "keep")
+}
+
+@Test func lyricsAppearanceDropsUnknownWeightAndAlignment() {
+    // A value this build doesn't offer reads as the style's own look, not a broken picker (#10038).
+    #expect(MusicLyricsAppearance(weight: "black", alignment: "justify").weight.isEmpty)
+    #expect(MusicLyricsAppearance(weight: "black", alignment: "justify").alignment.isEmpty)
+    #expect(MusicLyricsAppearance(weight: "light", alignment: "center").weight == "light")
 }
 
 @Test func lyricsAppearanceKeepsTheOldTextSizeSetting() throws {
@@ -311,6 +319,17 @@ private let apiTrack = MusicTrack(platform: .netease, songID: "42", title: "Silv
         #expect(await loader.onlineLyrics(for: apiTrack, playing: .netease) == nil)
     }
     #expect(await transport.urls.isEmpty)
+}
+
+@Test func lyricsAutoHideWaitsForTheSettingLyricsPlaybackAndLines() {
+    #expect(MusicLyricsAutoHide.key == "musicLyricsAutoHide")
+    #expect(MusicLyricsAutoHide.canHide(enabled: true, lyricsOpen: true, playing: true, hasLines: true))
+    #expect(!MusicLyricsAutoHide.canHide(enabled: false, lyricsOpen: true, playing: true, hasLines: true))
+    #expect(!MusicLyricsAutoHide.canHide(enabled: true, lyricsOpen: false, playing: true, hasLines: true))
+    #expect(!MusicLyricsAutoHide.canHide(enabled: true, lyricsOpen: true, playing: false, hasLines: true))
+    #expect(!MusicLyricsAutoHide.canHide(enabled: true, lyricsOpen: true, playing: true, hasLines: false))
+    #expect(!MusicLyricsAutoHide.canHide(enabled: true, lyricsOpen: true, playing: true, hasLines: true, timingShown: true))
+    #expect(!MusicLyricsAutoHide.canHide(enabled: true, lyricsOpen: true, playing: true, hasLines: true, voiceOver: true))
 }
 
 @Test func lyricsAPIGivesUpAfterItsShortTimeout() async throws {

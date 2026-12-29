@@ -96,11 +96,21 @@ public class CloudDriveBridgeTest {
             // FongMi's proxy:// shorthand (aowu Bili spiders): Bili ids stay loopback /proxy? addresses for the app's
             // Bilibili source, other actions go through the plugin's media route.
             check(bridge.rewriteAddress("proxy://do=bili&aid=1&cid=2&type=mpd").equals("http://127.0.0.1:9978/proxy?do=bili&aid=1&cid=2&type=mpd"), "proxy:// Bili id not kept for the app");
+            check(bridge.rewriteAddress("http://127.0.0.1:9978/proxy?do=quark&id=1").contains("/media?do=quark&id=1"), "TVBox proxy with do not routed");
+            // Aowu's drive lines wrap the CDN link in the plugin's own Go proxy on the danmaku port, with no `do`:
+            // thread 16 emits that wrapper, thread 1 the CDN link itself. Either way the player gets the link.
+            String aowuCdn = "https://dl-pc-zb.drive.quark.cn/file/abc?sign=x%2By&t=1";
+            String wrapped = "http://127.0.0.1:2525/proxy?url=" + URLEncoder.encode(aowuCdn, StandardCharsets.UTF_8) + "&thread=16&remove=true";
+            check(bridge.rewriteAddress(wrapped).equals(aowuCdn), "Aowu Go proxy wrapper not unwrapped");
+            check(bridge.rewriteAddress(aowuCdn).equals(aowuCdn), "Direct link rewritten");
+            String aowu = bridge.playback("{\"url\":\"" + wrapped + "\",\"header\":{\"Referer\":\"https://example.com\"}}");
+            check(new JSONObject(aowu).getString("url").equals(aowuCdn), "Aowu wrapped link not unwrapped in playback");
             check(bridge.rewriteAddress("proxy://do=Hxq&data=x").matches("http://127\\.0\\.0\\.1:\\d+/.+/media\\?do=Hxq&data=x"), "proxy:// not routed to the plugin proxy");
             check(bridge.extension("{\"Cloud-drive\":\"original\"}", new JSONObject()).contains("original"), "Empty credentials replaced existing config");
         }
         cloudFamilyCredentials();
         pluginCookieFiles();
+        tvTokens();
         wexPreferences();
         wexJavaThreads();
         ftyFamilyCredentials();
@@ -108,6 +118,9 @@ public class CloudDriveBridgeTest {
         suspendedListenerRecovers();
         foregroundRecoversListeners();
         directMediaRevealsTheCdnRequest();
+        revealedDirectRegistration();
+        bareQuarkDirectThread();
+        sharedRevealedAcrossClassLoaders();
         connectionDownloadsRevealTheCdnRequest();
         proxyAnswersForLivePlaylists();
         System.out.println("Cloud bridge checks passed (credentials, capability, range streaming, quality arrays).");
@@ -167,6 +180,104 @@ public class CloudDriveBridgeTest {
             check(upstreamRanges.size() == 1, "The probe should cost one upstream request");
             check(bridge.directMedia("http://127.0.0.1:9/other/drive/x") == null, "Foreign address accepted");
             check(bridge.directMedia(CloudDriveBridge.getUrl() + "?do=quark") == null, "A media address without a ranged answer was accepted");
+        }
+    }
+
+    /** #10081: only the source's unwrapping branch records its declared `thread`, so other links stay untouched. */
+    static void revealedDirectRegistration() throws Exception {
+        try (var bridge = new CloudDriveBridge(Files.createTempDirectory("cloud-revealed-test"))) {
+            String aowuCdn = "https://dl-pc-zb.drive.quark.cn/file/thread16?sign=x%2By&t=1";
+            String wrapped = "http://127.0.0.1:2525/proxy?url=" + URLEncoder.encode(aowuCdn, StandardCharsets.UTF_8) + "&thread=16&remove=true";
+            check(CloudDriveBridge.revealedThread(aowuCdn) == 0, "Unseen link already registered");
+            check(bridge.rewriteAddress(wrapped).equals(aowuCdn), "Aowu Go proxy wrapper not unwrapped");
+            check(CloudDriveBridge.revealedThread(aowuCdn) == 16, "Declared thread not registered");
+            check(new JSONObject(tvbox.runtime.InProcessHost.request("{\"command\":\"revealedDirect\",\"url\":\"" + aowuCdn + "\"}")).getInt("result") == 16,
+                "revealedDirect command lost the thread");
+            // thread <= 1 is the bare link: no registration, no change to playback.
+            String singleCdn = "https://dl-pc-zb.drive.quark.cn/file/thread1?sign=s";
+            bridge.rewriteAddress("http://127.0.0.1:2525/proxy?url=" + URLEncoder.encode(singleCdn, StandardCharsets.UTF_8) + "&thread=1&remove=true");
+            check(CloudDriveBridge.revealedThread(singleCdn) == 0, "Single-thread link was registered");
+            // Anything with `do` still goes through the plugin's media proxy and is never registered.
+            String doCdn = "https://dl-pc-zb.drive.quark.cn/file/do?sign=d";
+            String routed = bridge.rewriteAddress("http://127.0.0.1:9978/proxy?do=quark&url=" + URLEncoder.encode(doCdn, StandardCharsets.UTF_8) + "&thread=16");
+            check(routed.contains("/media?do=quark"), "do= proxy was unwrapped");
+            check(CloudDriveBridge.revealedThread(doCdn) == 0, "do= proxy was registered");
+            // Remote proxies, direct links and playback of a bare address never register anything.
+            String remoteCdn = "https://dl-pc-zb.drive.quark.cn/file/remote?sign=r";
+            bridge.rewriteAddress("https://example.com/proxy?url=" + URLEncoder.encode(remoteCdn, StandardCharsets.UTF_8) + "&thread=16");
+            bridge.playback("{\"url\":\"" + aowuCdn + "\"}");
+            check(CloudDriveBridge.revealedThread(remoteCdn) == 0, "Remote proxy was registered");
+            check(CloudDriveBridge.revealedThread("https://example.com/other.mp4") == 0, "Unrelated link was registered");
+            check(new JSONObject(tvbox.runtime.InProcessHost.request("{\"command\":\"revealedDirect\",\"url\":\"https://example.com/other.mp4\"}")).getInt("result") == 0,
+                "revealedDirect answered an unregistered link");
+            // Only the last 256 links are kept.
+            for (int i = 0; i < 256; i++)
+                bridge.rewriteAddress("http://127.0.0.1:2525/proxy?url=" + URLEncoder.encode("https://cdn.example.com/" + i, StandardCharsets.UTF_8) + "&thread=8");
+            check(CloudDriveBridge.revealedThread("https://cdn.example.com/255") == 8, "Latest link was dropped");
+            check(CloudDriveBridge.revealedThread(aowuCdn) == 0, "Remembered links grow without end");
+        }
+    }
+
+    /** Bare Quark CDN links (#10081): read on 6 connections, while other links stay untouched. */
+    static void bareQuarkDirectThread() throws Exception {
+        try (var bridge = new CloudDriveBridge(Files.createTempDirectory("cloud-bare-quark-test"))) {
+            String bare = "https://dl-pc-zb.drive.quark.cn/file/movie?sign=x%2By&t=1";
+            check(CloudDriveBridge.revealedThread(bare) == 0, "Unseen link already registered");
+            check(bridge.rewriteAddress(bare).equals(bare), "Bare CDN link was rewritten");
+            check(CloudDriveBridge.revealedThread(bare) == 6, "Bare Quark link was not registered");
+            // Swift may re-encode or drop the query; the query-less key still answers.
+            check(CloudDriveBridge.revealedThread("https://dl-pc-zb.drive.quark.cn/file/movie") == 6,
+                "Query-less lookup missed the registration");
+            check(new JSONObject(tvbox.runtime.InProcessHost.request(
+                "{\"command\":\"revealedDirect\",\"url\":\"https://dl-pc-zb.drive.quark.cn/file/movie?sign=x%252By&t=1\"}"))
+                .getInt("result") == 6, "revealedDirect missed the re-encoded link");
+            // An explicit thread<=1 from the unwrapping branch still wins over the bare-link default.
+            String single = "https://dl-pc-zb.drive.quark.cn/file/single?sign=s";
+            bridge.rewriteAddress("http://127.0.0.1:2525/proxy?url=" + URLEncoder.encode(single, StandardCharsets.UTF_8)
+                + "&thread=1&remove=true");
+            check(CloudDriveBridge.revealedThread(single) == 0, "Explicit single-thread link was registered");
+            check(CloudDriveBridge.revealedThread("https://dl-pc-zb.drive.quark.cn/file/single") == 0,
+                "Explicit single-thread key was registered");
+            // Emby/115 .strm, unrelated CDNs, HLS and do= proxies never register anything.
+            String emby = "http://192.0.2.1:2345/videos/1/original.strm";
+            String hls = "https://example.com/live/index.m3u8";
+            String doCdn = "https://dl-pc-zb.drive.quark.cn/file/do?sign=d";
+            bridge.rewriteAddress(emby);
+            bridge.rewriteAddress(hls);
+            bridge.rewriteAddress("http://127.0.0.1:9978/proxy?do=quark&url=" + URLEncoder.encode(doCdn, StandardCharsets.UTF_8));
+            check(CloudDriveBridge.revealedThread(emby) == 0, "Emby/115 .strm was registered");
+            check(CloudDriveBridge.revealedThread(hls) == 0, "HLS playlist was registered");
+            check(CloudDriveBridge.revealedThread(doCdn) == 0, "do= proxy was registered");
+        }
+    }
+
+    /** macOS plugins run in a child class loader: a registration made there must be visible to the host copy. */
+    static void sharedRevealedAcrossClassLoaders() throws Exception {
+        var location = CloudDriveBridge.class.getProtectionDomain().getCodeSource().getLocation();
+        var loader = new URLClassLoader(new URL[]{location}, CloudDriveBridgeTest.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> found = findLoadedClass(name);
+                    if (found == null && name.startsWith("tvbox.runtime.")) {
+                        try { found = findClass(name); } catch (ClassNotFoundException ignored) { }
+                    }
+                    if (found == null) found = super.loadClass(name, false);
+                    if (resolve) resolveClass(found);
+                    return found;
+                }
+            }
+        };
+        Class<?> child = loader.loadClass("tvbox.runtime.CloudDriveBridge");
+        check(child != CloudDriveBridge.class, "Child class loader shared the host's bridge class");
+        try (var autoCloseable = (AutoCloseable) child.getDeclaredConstructor(Path.class)
+            .newInstance(Files.createTempDirectory("cloud-loader-test"))) {
+            var rewrite = child.getDeclaredMethod("rewriteAddress", String.class, int.class);
+            rewrite.setAccessible(true);
+            String bare = "https://dl-pc-zb.drive.quark.cn/file/child?sig=1";
+            rewrite.invoke(autoCloseable, bare, 0);
+            check(CloudDriveBridge.revealedThread(bare) == 6, "Child registration was invisible to the host");
+            check(CloudDriveBridge.revealedThread("https://dl-pc-zb.drive.quark.cn/file/child") == 6,
+                "Child query-less registration was invisible to the host");
         }
     }
 
@@ -419,6 +530,32 @@ public class CloudDriveBridgeTest {
         check(Files.readString(shared.resolve("quark_cookie.txt")).equals(own), "The plugin's own sign-in of the same account was replaced");
         CloudDriveBridge.seedDriveCookies(accounts.put("quarkCookie", "__pus=signed-in-again"), files);
         check(new JSONObject(Files.readString(shared.resolve("quark_cookie.txt"))).getString("cookie").equals("__pus=signed-in-again"), "A new app sign-in did not reach TVBox/quark_cookie.txt");
+    }
+
+    static void tvTokens() throws Exception {
+        Path files = Files.createTempDirectory("tv-token-test").resolve("files");
+        CloudDriveBridge.seedTVTokens(null, files);
+        Path shared = files.resolveSibling("external").resolve("TVBox");
+        check(!Files.exists(shared.resolve("uc_token.txt")), "A null grant created a TV token file");
+        String app = new JSONObject().put("device_id", "d1").put("access_token", "a1")
+            .put("refresh_token", "r1").put("start_time", 1000).put("expires_in", 604800).toString();
+        CloudDriveBridge.seedTVTokens(new JSONObject().put("uc_tv_token", app), files);
+        check(new JSONObject(Files.readString(shared.resolve("uc_token.txt"))).getString("access_token").equals("a1"),
+            "The granted UC TV token was not seeded");
+        // A plugin's own newer refresh stays; a newer app token replaces it.
+        String plugin = new JSONObject().put("device_id", "d1").put("access_token", "a2")
+            .put("refresh_token", "r2").put("start_time", 2000).toString();
+        Files.writeString(shared.resolve("uc_token.txt"), plugin);
+        CloudDriveBridge.seedTVTokens(new JSONObject().put("uc_tv_token", app), files);
+        check(Files.readString(shared.resolve("uc_token.txt")).equals(plugin), "A plugin's newer TV token was overwritten");
+        String newerApp = new JSONObject().put("device_id", "d1").put("access_token", "a3")
+            .put("refresh_token", "r3").put("start_time", 3000).toString();
+        CloudDriveBridge.seedTVTokens(new JSONObject().put("uc_tv_token", newerApp), files);
+        check(new JSONObject(Files.readString(shared.resolve("uc_token.txt"))).getString("access_token").equals("a3"),
+            "A refreshed app TV token did not reach the plugin");
+        CloudDriveBridge.seedTVTokens(new JSONObject().put("quark_tv_token", app), files);
+        check(new JSONObject(Files.readString(shared.resolve("quark_token.txt"))).getString("access_token").equals("a1"),
+            "The granted Quark TV token was not seeded");
     }
 
     static void wexPreferences() throws Exception {

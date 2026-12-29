@@ -51,6 +51,18 @@ struct TransferPlan: Codable, Sendable {
     /// The source's comment feed for this episode, so cached playback can show the same
     /// comments the stream had (#4819). Nil for a Bilibili feed, whose cid covers it.
     var danmakuFeed: String?
+    /// A matching external subtitle kept beside the cached video under `Subs/` (#10484).
+    struct SavedSubtitle: Codable, Sendable, Equatable {
+        var name: String
+        var file: String
+        var language: String
+        var format: String
+    }
+    /// Source subtitles saved with this download, so offline playback shows the same ones as streaming. Nil in a plan
+    /// from before they were kept; empty when the source had none that match.
+    var subtitles: [SavedSubtitle]?
+    /// HLS: ad segments were left out (#2320), so a renewed link leaves them out as well and its parts still match.
+    var skipsAds: Bool?
     var expected: Int64? {
         guard kind != .hls else { return nil }
         let lengths = files.map(\.length)
@@ -61,12 +73,22 @@ struct TransferPlan: Codable, Sendable {
 enum TransferError: LocalizedError, Equatable {
     /// The address answered 401/403/404/410: links from most sources expire, so the episode is resolved again.
     case expired(Int)
+    /// Nothing listens any more at an address on this device: iOS takes back a suspended app's listeners, and a plugin's
+    /// server comes back on another port. The episode is resolved again, as with a link that expired (#10546).
+    case serverGone
     case http(Int)
     case live, protected, notMedia, rangeLost, incomplete, noSpace(needed: Int64, available: Int64)
     var retriable: Bool {
         switch self {
         case .http(let status): status == 429 || status >= 500 || status == 0
         case .incomplete: true
+        default: false
+        }
+    }
+    /// Asking the source for the episode's link again may help.
+    var renews: Bool {
+        switch self {
+        case .expired, .serverGone: true
         default: false
         }
     }
@@ -80,6 +102,7 @@ enum TransferError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .expired(let status): L10n.text("The video link stopped working (HTTP %lld) and could not be renewed. Try again later.", status)
+        case .serverGone: URLError(.cannotConnectToHost).localizedDescription
         case .http(let status): L10n.text("The server returned HTTP %lld.", status)
         case .live: L10n.text("Live streams can't be cached.")
         case .protected: L10n.text("This video is protected and can't be cached.")
@@ -114,6 +137,8 @@ struct Transfer: Sendable {
     let resolve: @Sendable () async throws -> Channel
     let note: @Sendable (TransferNote) async -> Void
     var growth = DownloadConnections.Growth()
+    /// The clear copies encrypted episodes are read from.
+    var copies = CENCFiles.shared
 
     private var planFile: URL { folder.appending(path: "plan.json") }
 
@@ -126,8 +151,17 @@ struct Transfer: Sendable {
         DownloadStream.began(live, in: folder)
         defer { DownloadStream.ended(live, in: folder) }
         var plan: TransferPlan
-        if let data = try? Data(contentsOf: planFile), let saved = try? JSONDecoder().decode(TransferPlan.self, from: data) { plan = saved }
-        else { plan = try await prepare(try await resolve()); try save(plan) }
+        if let data = try? Data(contentsOf: planFile), let saved = try? JSONDecoder().decode(TransferPlan.self, from: data) {
+            plan = try await current(saved)
+        }
+        else {
+            var link = try await resolve()
+            // The plugin's server went between answering and the first byte: asked once more, it answers with its new one.
+            do { plan = try await prepare(link) }
+            catch TransferError.serverGone { link = try await resolve(); plan = try await prepare(link) }
+            plan.subtitles = await Self.saveSubtitles(from: link, in: folder, session: session)
+            try save(plan)
+        }
         var renewals = 0
         while finishedFile(plan) == nil {
             try Task.checkCancellation()
@@ -140,12 +174,12 @@ struct Transfer: Sendable {
                 plan = box.plan
                 try save(plan)
                 break
-            } catch TransferError.expired(let status) {
+            } catch let error as TransferError where error.renews {
                 plan = box.plan
                 try? save(plan)
-                guard renewals < 2 else { throw TransferError.expired(status) }
+                guard renewals < 2 else { throw error }
                 renewals += 1
-                Diagnostics.shared.record(.info, "download", "renewing link status=\(status) folder=\(folder.lastPathComponent)")
+                Diagnostics.shared.record(.info, "download", "renewing link reason=\(error) folder=\(folder.lastPathComponent)")
                 plan = try await renew(plan)
                 try save(plan)
             } catch {
@@ -154,13 +188,33 @@ struct Transfer: Sendable {
             }
         }
         await note(.finishing)
-        return try await finish(plan)
+        let media = try await finish(plan)
+        plan.files.flatMap(\.urls).forEach(copies.discard)
+        return media
+    }
+
+    /// A saved plan whose clear copy is read at another address now, or is gone and made again.
+    private func current(_ saved: TransferPlan) async throws -> TransferPlan {
+        guard finishedFile(saved) == nil, let index = saved.files.firstIndex(where: { $0.urls.contains(where: copies.isCopy) }),
+              let url = saved.files[index].urls.first(where: copies.isCopy) else { return saved }
+        var plan = saved
+        if let address = await copies.address(for: url) { plan.files[index].urls = [address] } else { plan = try await renew(saved) }
+        try save(plan)
+        return plan
+    }
+
+    /// Deletes the clear copy a removed download in `folder` was reading.
+    static func discardCopies(of folder: URL, in copies: CENCFiles = .shared) {
+        guard let data = try? Data(contentsOf: folder.appending(path: "plan.json")),
+              let plan = try? JSONDecoder().decode(TransferPlan.self, from: data) else { return }
+        plan.files.flatMap(\.urls).forEach(copies.discard)
     }
 
     // MARK: Planning
 
     /// Works out what the resolved address is: DASH, an HLS playlist, or a plain file.
-    func prepare(_ channel: Channel) async throws -> TransferPlan {
+    /// `skipsAds`: leaves out the ad segments of an HLS playlist, as Skip Ad Segments does while streaming.
+    func prepare(_ channel: Channel, skipsAds: Bool = AdSkip.enabled) async throws -> TransferPlan {
         if let dash = DashStreams.files(for: channel.url) {
             var plan = try await prepare(dash)
             plan.danmakuFeed = DanmakuSource.feed(for: channel.url)
@@ -176,7 +230,7 @@ struct Transfer: Sendable {
             if Self.total(response).map({ $0 > Int64(head.count) }) ?? (head.count >= 65_536) {
                 text = String(decoding: try await get([channel.url], headers: headers, counts: false).0, as: UTF8.self)
             }
-            var plan = try await prepareHLS(text, base: base, headers: headers)
+            var plan = try await prepareHLS(text, base: base, headers: headers, skipsAds: skipsAds)
             plan.danmakuFeed = DanmakuSource.feed(for: channel.url)
             return plan
         }
@@ -204,7 +258,7 @@ struct Transfer: Sendable {
                             streamInfo: dash.streamInfo, label: dash.label, cid: dash.cid, duration: dash.duration)
     }
 
-    private func prepareHLS(_ playlist: String, base: URL, headers: [String: String]) async throws -> TransferPlan {
+    private func prepareHLS(_ playlist: String, base: URL, headers: [String: String], skipsAds: Bool) async throws -> TransferPlan {
         var text = playlist, base = base, label: String?
         // A master playlist: take the best variant (by bandwidth), which may itself be a master.
         for _ in 0..<3 {
@@ -214,8 +268,16 @@ struct Transfer: Sendable {
             guard Self.isPlaylist(data) else { throw TransferError.notMedia }
             text = String(decoding: data, as: UTF8.self); base = response.url ?? best.url
         }
+        var cut: Bool?
+        if skipsAds, let cleaned = HLS.withoutAds(text, base: base) {
+            Diagnostics.shared.record(.info, "download", "ads left out runs=\(cleaned.runs) seconds=\(Int(cleaned.seconds)) host=\(cleaned.host)")
+            text = cleaned.text
+            cut = true
+        }
         let local = try HLS.localize(text, base: base)
-        return TransferPlan(kind: .hls, headers: headers, parts: local.parts, playlist: local.playlist, label: label)
+        var plan = TransferPlan(kind: .hls, headers: headers, parts: local.parts, playlist: local.playlist, label: label)
+        plan.skipsAds = cut
+        return plan
     }
 
     /// Resolves the episode again after its links expired and carries the progress over when the
@@ -224,9 +286,16 @@ struct Transfer: Sendable {
         let channel = try await resolve()
         var plan: TransferPlan
         if old.kind == .dash, let dash = DashStreams.files(for: channel.url, quality: old.quality) { plan = try await prepare(dash) }
-        else { plan = try await prepare(channel) }
+        else {
+            // As the download started, whatever the switch says now: other segments would start it over.
+            plan = try await prepare(channel, skipsAds: old.kind == .hls ? old.skipsAds == true : AdSkip.enabled)
+        }
+        // An encrypted episode came as a new clear copy.
+        old.files.flatMap(\.urls).filter { url in !plan.files.contains { $0.urls.contains(url) } }.forEach(copies.discard)
         // A link renewed after the feed left the registry keeps the one the download started with (#4819).
         if plan.danmakuFeed == nil { plan.danmakuFeed = old.danmakuFeed }
+        // Subtitles already saved beside the video stay with it when its media link is renewed.
+        if plan.subtitles == nil { plan.subtitles = old.subtitles }
         if plan.kind == old.kind {
             switch plan.kind {
             case .file, .dash:
@@ -248,6 +317,32 @@ struct Transfer: Sendable {
     private func finishedFile(_ plan: TransferPlan) -> String? {
         guard plan.kind == .file, !FileManager.default.fileExists(atPath: folder.appending(path: "parts").appending(path: plan.files[0].name).path) else { return nil }
         return ["media." + (plan.fileExtension ?? "mp4"), DownloadLibrary.rewrappedName].first { FileManager.default.fileExists(atPath: folder.appending(path: $0).path) }
+    }
+
+    /// Keeps the source's subtitles that match `channel` in `folder/Subs`, so a cached video can show the
+    /// same subtitles offline (#10484). A missing or oversized subtitle is skipped without stopping the transfer.
+    static func saveSubtitles(from channel: Channel, in folder: URL, session: URLSession = .shared) async -> [TransferPlan.SavedSubtitle] {
+        let wanted = SubtitleMatch.candidates(channel.subtitles, video: SubtitleMatch.videoName(for: channel)).prefix(SubtitleFile.mostTracks)
+        guard !wanted.isEmpty else { return [] }
+        let subs = folder.appending(path: "Subs")
+        try? FileManager.default.createDirectory(at: subs, withIntermediateDirectories: true)
+        // Side by side: the video waits for them, and one slow address shouldn't hold it for each in turn.
+        return await withTaskGroup(of: (Int, TransferPlan.SavedSubtitle?).self) { group in
+            for (index, subtitle) in wanted.enumerated() {
+                group.addTask {
+                    guard let data = try? await SubtitleFile.download(subtitle.url, headers: channel.headers, session: session),
+                          !data.isEmpty else { return (index, nil) }
+                    let ext = (subtitle.name as NSString).pathExtension.lowercased()
+                    let safe = ["srt", "ass", "ssa", "vtt", "zip"].contains(ext) ? ext : "srt"
+                    let file = "Subs/\(index)-\(UUID().uuidString.prefix(8)).\(safe)"
+                    guard (try? data.write(to: folder.appending(path: file), options: .atomic)) != nil else { return (index, nil) }
+                    return (index, .init(name: subtitle.name, file: file, language: subtitle.language, format: subtitle.format))
+                }
+            }
+            var saved: [(Int, TransferPlan.SavedSubtitle)] = []
+            for await (index, subtitle) in group { if let subtitle { saved.append((index, subtitle)) } }
+            return saved.sorted { $0.0 < $1.0 }.map(\.1)
+        }
     }
 
     private func save(_ plan: TransferPlan) throws {
@@ -408,7 +503,7 @@ struct Transfer: Sendable {
                     throw CancellationError()
                 } catch let error as URLError where [.notConnectedToInternet, .timedOut, .networkConnectionLost, .cannotConnectToHost,
                                                      .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed, .badServerResponse].contains(error.code) {
-                    failure = error
+                    failure = error.code == .cannotConnectToHost && ["127.0.0.1", "localhost"].contains(url.host() ?? "") ? TransferError.serverGone : error
                 } catch { throw error }
             }
             if refused == urls.count { throw failure }
@@ -558,6 +653,16 @@ enum HLS {
             }
         }
         return result
+    }
+
+    /// The playlist without the ad runs `AdSkip` clearly recognizes; nil when there are none. A film encrypted without
+    /// an IV of its own is left whole: its segments are then decrypted by their place in the playlist, which a cut
+    /// moves, and a download keeps the damage.
+    static func withoutAds(_ text: String, base: URL) -> AdSkip.Result? {
+        let keys = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("#EXT-X-KEY:") }
+            .map { attributes(String($0.dropFirst("#EXT-X-KEY:".count))) }
+        guard keys.allSatisfy({ $0["METHOD"] == "NONE" || $0["IV"] != nil }) else { return nil }
+        return AdSkip.clean(text, origin: base)
     }
 
     /// The playlist with every key, initialization section and segment pointed at a file under `parts/`,

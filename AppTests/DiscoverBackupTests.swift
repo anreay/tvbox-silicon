@@ -62,6 +62,42 @@ import XCTest
         XCTAssertEqual(Store.restorableSettings(damaged).refused, Set(damaged.keys))
     }
 
+    func testDoubanCategoryVisibilityRespectsMasterAndEachChoice() {
+        typealias Feed = DoubanCatalog.Feed
+        XCTAssertEqual(Feed.visible(master: true, movies: true, series: true, variety: true), Feed.allCases)
+        XCTAssertEqual(Feed.visible(master: true, movies: false, series: true, variety: true), [.television, .variety])
+        XCTAssertEqual(Feed.visible(master: true, movies: true, series: false, variety: true), [.movies, .variety])
+        XCTAssertEqual(Feed.visible(master: true, movies: true, series: true, variety: false), [.movies, .television])
+        XCTAssertTrue(Feed.visible(master: true, movies: false, series: false, variety: false).isEmpty)
+        XCTAssertTrue(Feed.visible(master: false, movies: true, series: true, variety: true).isEmpty)
+    }
+
+    func testDoubanCategoriesSurviveBackupIndependentlyOfMasterSwitch() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let choices = ["discover.doubanShown": false, "discover.doubanMoviesShown": false,
+                       "discover.doubanSeriesShown": true, "discover.doubanVarietyShown": false]
+        let keys = Store.backupSettings
+        for (key, on) in choices { defaults.set(on, forKey: key) }
+        let saved = BackupSettings.read(defaults, keys: keys)
+        let (values, refused) = Store.restorableSettings(saved)
+        XCTAssertTrue(refused.isEmpty)
+        for (key, on) in choices { defaults.set(!on, forKey: key) }
+        BackupSettings.write(values, to: defaults, keys: keys, mode: .replace)
+        for (key, on) in choices { XCTAssertEqual(defaults.object(forKey: key) as? Bool, on, key) }
+
+        // An older backup has only the master switch; it cannot overwrite the newer saved feed choices.
+        let old = ["discover.doubanShown": BackupValue.bool(true)]
+        BackupSettings.write(old, to: defaults, keys: keys, mode: .replace, covered: Set(old.keys))
+        XCTAssertTrue(defaults.bool(forKey: "discover.doubanShown"))
+        for (key, on) in choices where key != "discover.doubanShown" {
+            XCTAssertEqual(defaults.object(forKey: key) as? Bool, on, key)
+        }
+        let damaged = ["discover.doubanMoviesShown": BackupValue.int(0)]
+        XCTAssertEqual(Store.restorableSettings(damaged).refused, Set(damaged.keys))
+    }
+
     func testReplaceKeepsSectionsOutsideTheBackupOrRefused() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -76,6 +112,42 @@ import XCTest
         XCTAssertEqual(defaults.string(forKey: "discover.sectionOrder"), "popular,following")
         XCTAssertEqual(defaults.string(forKey: "discover.hiddenSections"), "people")
         XCTAssertTrue(defaults.bool(forKey: "discover.doubanShown"))
+    }
+
+    func testMusicShelfOrderKeepsCurrentDefaultAndPersistsReordering() {
+        let sections = ["charts", "playlists", "albums", "moreCharts"].map {
+            MusicBrowseSection(id: $0, title: $0, collections: [])
+        }
+        XCTAssertEqual(MusicBrowse.ordered(sections, saved: "").map(\.id), sections.map(\.id))
+
+        let saved = MusicBrowse.storingShelfOrder(["albums", "charts", "playlists", "moreCharts"], preserving: "")
+        XCTAssertEqual(MusicBrowse.ordered(sections, saved: saved).map(\.id),
+                       ["albums", "charts", "playlists", "moreCharts"])
+        XCTAssertEqual(MusicBrowse.shelfOrder(saved), ["albums", "charts", "playlists", "moreCharts"])
+    }
+
+    func testMusicShelfOrderRetainsUnavailableShelfIDs() {
+        let old = MusicBrowse.storingShelfOrder(["charts", "hidden", "playlists"], preserving: "")
+        let withUnavailable = MusicBrowse.storingShelfOrder(["albums", "charts", "playlists"], preserving: old)
+        XCTAssertEqual(MusicBrowse.shelfOrder(withUnavailable), ["albums", "charts", "hidden", "playlists"])
+
+        let offline = #"[ "charts", "offline", "playlists" ]"#
+        let saved = MusicBrowse.storingShelfOrder(["albums", "charts", "playlists"], preserving: offline)
+        XCTAssertEqual(MusicBrowse.shelfOrder(saved), ["albums", "charts", "offline", "playlists"])
+    }
+
+    func testMusicShelfStyleSwitchPersistsAndRejectsUnknownBackupValues() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(MusicBrowse.ShelfStyle.stored(defaults.string(forKey: MusicBrowse.shelfStyleKey)), .thumbnails)
+        defaults.set(MusicBrowse.ShelfStyle.list.rawValue, forKey: MusicBrowse.shelfStyleKey)
+        XCTAssertEqual(MusicBrowse.ShelfStyle.stored(defaults.string(forKey: MusicBrowse.shelfStyleKey)), .list)
+
+        let valid: [String: BackupValue] = [MusicBrowse.shelfStyleKey: .string(MusicBrowse.ShelfStyle.list.rawValue)]
+        XCTAssertEqual(Store.restorableSettings(valid).accepted, valid)
+        let invalid: [String: BackupValue] = [MusicBrowse.shelfStyleKey: .string("cards")]
+        XCTAssertEqual(Store.restorableSettings(invalid).refused, Set(invalid.keys))
     }
 }
 

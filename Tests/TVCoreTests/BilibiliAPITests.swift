@@ -12,6 +12,18 @@ import Testing
         #expect(BilibiliAPI.pageURL(bvid: "BV1xx411c7mD/../x") == nil)
     }
 
+    /// A reply to a reply is sent into the same thread and names whom it answers.
+    @Test func commentsAreSentWhereTheyBelong() throws {
+        func made(_ id: Int, _ name: String) throws -> BilibiliAPI.Comment {
+            try #require(BilibiliAPI.comment(["rpid": .number(Double(id)), "mid": .number(7), "member": .object(["uname": .string(name)])]))
+        }
+        let root = try made(10, "甲"), answer = try made(11, "乙")
+        #expect(root.mid == 7)
+        #expect(BilibiliAPI.commentFields("好", aid: 5, root: nil, to: nil) == ["type": "1", "oid": "5", "plat": "1", "message": "好"])
+        #expect(BilibiliAPI.commentFields("好", aid: 5, root: root, to: root) == ["type": "1", "oid": "5", "plat": "1", "message": "好", "root": "10", "parent": "10"])
+        #expect(BilibiliAPI.commentFields("好", aid: 5, root: root, to: answer) == ["type": "1", "oid": "5", "plat": "1", "message": "回复 @乙 :好", "root": "10", "parent": "11"])
+    }
+
     @Test func creditLinksOpenTheirCategory() throws {
         let json: [String: JSONValue] = [
             "vod_id": .string("BV1"), "vod_name": .string("T"),
@@ -50,6 +62,20 @@ import Testing
         #expect(Video(json: ["vod_id": .string("x")], origin: origin)?.tagIDs == nil)
         let saved = #"{"id":"a","name":"A","posterHeaders":{},"remarks":"","synopsis":"","episodes":[]}"#
         #expect(try JSONDecoder().decode(Video.self, from: Data(saved.utf8)).tagIDs == nil)
+    }
+
+    @Test func tagsOnlyTheDetailAnswerHasShowToo() throws {
+        func video(_ fields: [String: String]) throws -> Video {
+            try #require(Video(json: fields.mapValues { .string($0) }.merging(["vod_id": .string("x")]) { $1 }, origin: origin))
+        }
+        // #4696: the listing named none, so the page showed none.
+        let bare = try video([:]), detail = try video(["type_name": "电影", "vod_tag": "科幻,灾难，动作/冒险"])
+        #expect(bare.tags(with: nil).isEmpty)
+        #expect(bare.tags(with: detail) == ["电影", "科幻", "灾难", "动作", "冒险"])
+        // The listing's come first, a tag both give shows once, and a drive's marker never does.
+        let listed = try video(["vod_class": "动作, 科幻", "vod_tag": "folder"])
+        #expect(listed.tags(with: detail) == ["动作", "科幻", "电影", "灾难", "冒险"])
+        #expect(listed.tags(with: bare) == ["动作", "科幻"])
     }
 
     @Test func spaceCategoriesNameTheirUP() {

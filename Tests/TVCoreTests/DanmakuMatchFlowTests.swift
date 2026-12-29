@@ -94,6 +94,26 @@ private actor MatchServer {
     #expect(await server.requests() == ["GET /api/v2/comment/903"])
 }
 
+@Test func danmakuPickFollowsAReleaseGroupsNextFile() async throws {
+    // #9654: the next file's number stood alone in brackets, wasn't read, and the show picked by hand wasn't followed.
+    let root = FileManager.default.temporaryDirectory.appending(path: "danmaku-follow-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let server = MatchServer()
+    let cache = MediaCache(root: root)
+    let resolver = DanmakuResolver(cache: cache, http: .init { try await server.send($0) }, dandanServer: "https://example.com")
+    func asked(_ number: Int) -> PlaybackHistoryContext {
+        let file = PlaybackHistoryContext(origin: URL(string: "https://example.com/drive")!, sourceKey: "s", sourceName: "S", videoID: "v", videoName: "谷雨",
+            episodeID: "e\(number)", episodeName: "[Group][Rain Name S1][\(number)][1080P][BDRip][FLAC]", episodeFlag: "f")
+        return DanmakuQuery(file).context(file)
+    }
+    resolver.remember(DanmakuMapping(provider: "tencent", title: "谷雨", year: nil,
+        tracks: (17...18).map { (number: Int) in DanmakuTrack(number: number, title: "第\(number)集", id: "9\(number)", source: "tencent") }, animeID: "9", source: "tencent"),
+        for: asked(17), ticket: cache.ticket(), picked: true)
+    let next = try await DanmakuChain([resolver]).resolve(asked(18), savedOnly: true)
+    #expect(next.state == "loaded")
+    #expect(await server.requests() == ["GET /api/v2/comment/918"])
+}
+
 @Test func danmakuFileMatchesAgreeOnTheEpisodeNumber() {
     #expect(DanmakuResolver.agrees("第17集 长安", with: "第17集"))
     #expect(!DanmakuResolver.agrees("第18集", with: "第17集"))
@@ -111,4 +131,26 @@ private actor MatchServer {
     #expect(DanmakuResolver.seasonAgrees("现在就出发 第三季", with: "现在就出发"))
     #expect(DanmakuResolver.seasonAgrees("别的节目 第三季", with: "现在就出发 第四季"))
     #expect(DanmakuResolver.seasonAgrees("", with: "现在就出发 第四季"))
+}
+
+/// iQIYI lists a series and a short drama of the same title and year (#10465, #10586).
+@Test func danmakuTellsASeriesFromAShortDramaOfItsName() {
+    func album(_ id: Int, _ channel: String, episodes: Int, host: String) -> [String: Any] {
+        ["albumInfo": ["title": "新聊斋", "qipuId": id, "channel": channel, "year": ["value": "2026"],
+                       "videos": (1...episodes).map { ["number": "\($0)", "title": "第\($0)集", "pageUrl": "\(host)\($0).html"] }] as [String: Any]]
+    }
+    let series = album(1, "电视剧,2", episodes: 30, host: "https://v.qq.com/x/cover/mzc002008mqkh7a/n4103wx1d")
+    let short = album(2, "短剧,35", episodes: 12, host: "https://www.iqiyi.com/v_1z3x45p6p")
+    func pages(_ title: String, _ episode: String, source: String = "S", works: [[String: Any]]) -> Int? {
+        let asked = PlaybackHistoryContext(origin: URL(string: "https://example.com/drive")!, sourceKey: "s", sourceName: source, videoID: "v", videoName: title,
+            episodeID: "e", episodeName: episode, episodeFlag: "f")
+        return OfficialDanmakuCatalog.parseIQiyi(["data": ["templates": works]], context: asked)?.tracks.count
+    }
+    #expect(pages("新聊斋2026", "第26集", works: [short, series]) == 30)
+    #expect(pages("新聊斋", "第2集", works: [short, series]) == 30)
+    // On a source of short dramas either could be playing.
+    #expect(pages("新聊斋", "第2集", source: "红果短剧", works: [short, series]) == nil)
+    #expect(pages("新聊斋", "第2集", works: [short]) == 12)
+    // Two series of one name stay ambiguous.
+    #expect(pages("新聊斋", "第2集", works: [series, album(3, "电视剧,2", episodes: 20, host: "https://www.iqiyi.com/v_1m9qq116l")]) == nil)
 }

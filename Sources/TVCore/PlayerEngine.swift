@@ -75,11 +75,22 @@ public struct DolbyVisionSource: Equatable, Sendable {
     /// "FEL" or "MEL" for profile 7; nil for other profiles, or when the RPU couldn't be read.
     public var layer: String?
     public var isFEL: Bool { layer == "FEL" }
+    /// Whether the container says so; false when only the picture's own metadata does.
+    public var isDeclared: Bool
 
     /// `enhancement` as `TVMStream.doviEnhancement` has it: 2 full, 1 minimal, 0 unknown.
-    public init(profile: Int, enhancement: Int) {
+    public init(profile: Int, enhancement: Int, isDeclared: Bool = true) {
         self.profile = profile
+        self.isDeclared = isDeclared
         layer = profile == 7 ? [1: "MEL", 2: "FEL"][enhancement] : nil
+    }
+
+    /// Whether `engine` shows this picture in its colours. Profile 5 has Dolby's own colour coding and no HDR10 picture
+    /// beneath: mpv's output here shows it green and purple, and so does AetherEngine when the container doesn't declare
+    /// it, which it looks for only in files it opens by address (#10113). AVPlayer shows it, through the repackager.
+    public func showsColors(in engine: PlayerEngine) -> Bool {
+        guard profile == 5 else { return true }
+        return engine == .aether ? isDeclared : engine != .mpv
     }
 
     /// The profile a Dolby Vision configuration box (`dvcC`, `dvvC`, `dvwC`) declares: its third byte's top seven bits.
@@ -140,6 +151,76 @@ public enum DolbyVisionFEL {
 
     /// Settings shows the switch only where it does something: AetherEngine runs and decodes HEVC in hardware.
     public static func offered(aetherRuns: Bool) -> Bool { aetherRuns && decodesHEVCInHardware }
+}
+
+/// Settings › Playback › Lossless Atmos & DTS:X: TrueHD Atmos and DTS:X keep their objects and heights (#9746). No Apple
+/// device takes either as it is or sends it on to a receiver, and FFmpeg decodes their 7.1 alone, so AetherEngine renders
+/// the objects to 7.1.4 (its `TrueHDObjectAudio` and `DTSXObjectAudio` components): spatial audio on iPhone, iPad and Mac,
+/// Dolby Atmos on a receiver behind an Apple TV. Off unless turned on: AetherEngine plays such a file, without what only
+/// AVPlayer offers. Docs/object-audio.md.
+public enum ObjectAudio {
+    public static let key = "player.objectAudio"
+
+    public static func isOn(_ defaults: UserDefaults = .standard) -> Bool { defaults.bool(forKey: key) }
+
+    /// The system plays the rendered sound as spatial audio from 26 on.
+    public static var systemPlaysIt: Bool {
+        if #available(iOS 26, tvOS 26, macOS 26, *) { true } else { false }
+    }
+
+    /// Settings shows the switch only where it does something.
+    public static func offered(aetherRuns: Bool, systemPlaysIt: Bool = systemPlaysIt) -> Bool { aetherRuns && systemPlaysIt }
+
+    /// Whether Automatic plays this file in AetherEngine for its sound. Not one whose HDR picture has to be converted for
+    /// this screen (`convertsPicture`), which stays in mpv, nor where AetherEngine would decode 4K HEVC in software.
+    public static func playsInAether(_ hasObjects: Bool, engine: PlayerEngine, isOn: Bool, aetherRuns: Bool, convertsPicture: Bool,
+                                     failed: Set<PlayerEngine>, systemPlaysIt: Bool = systemPlaysIt,
+                                     hardwareHEVC: Bool = DolbyVisionFEL.decodesHEVCInHardware) -> Bool {
+        engine == .automatic && hasObjects && isOn && offered(aetherRuns: aetherRuns, systemPlaysIt: systemPlaysIt)
+            && hardwareHEVC && !convertsPicture && !failed.contains(.aether)
+    }
+
+    /// Under the switch in Settings.
+    public static var note: String {
+        L10n.text("TrueHD Atmos and DTS:X play in AetherEngine with their height channels, as spatial audio on headphones or as Dolby Atmos on a receiver. Off, they play as lossless 7.1. The sound is rendered on this device, not passed through.")
+    }
+}
+
+/// Settings › Playback › Surround on Headphones: what AetherEngine plays in surround becomes binaural stereo (its
+/// `AudioShaping.binaural`), each channel, heights included, a speaker around the listener, instead of a flat downmix.
+/// Only while the sound goes to headphones the system plays no Spatial Audio on: AirPods keep theirs, with head tracking,
+/// and speakers and receivers their channels. Off unless turned on. Docs/object-audio.md.
+public enum HeadphoneSurround {
+    public static let key = "player.headphoneSurround"
+
+    public static func isOn(_ defaults: UserDefaults = .standard) -> Bool { defaults.bool(forKey: key) }
+
+    /// One output of the audio route: `AVAudioSession.Port`'s raw value, and whether the system plays Spatial Audio on it.
+    public struct Output: Sendable {
+        let port: String, spatial: Bool
+        public init(port: String, spatial: Bool) { self.port = port; self.spatial = spatial }
+    }
+
+    /// The ports headphones are on. A Bluetooth speaker or a USB DAC on desk speakers can't be told from headphones.
+    static let ports: Set<String> = ["Headphones", "BluetoothA2DPOutput", "BluetoothLE", "USBAudio"]
+
+    /// Whether everything the sound goes to is headphones without the system's own Spatial Audio.
+    public static func fits(_ outputs: [Output]) -> Bool {
+        !outputs.isEmpty && outputs.allSatisfy { ports.contains($0.port) && !$0.spatial }
+    }
+
+    /// Whether a Mac's output is Apple's own Bluetooth headphones (AirPods, Beats), by CoreAudio's model: the Bluetooth
+    /// product and vendor in hexadecimal, "2014 4c", where 4c is Apple. Other outputs have names there ("Speaker").
+    public static func isAppleBluetooth(modelUID: String?) -> Bool {
+        guard let parts = modelUID?.split(separator: " "), parts.count == 2 else { return false }
+        return UInt32(parts[0], radix: 16) != nil && UInt32(parts[1], radix: 16) == 0x4c
+    }
+
+    /// Under the switch in Settings.
+    public static var note: String {
+        L10n.text("On ordinary wired or Bluetooth headphones, surround sound played in AetherEngine comes from around and above you (binaural rendering). Turn on Lossless Atmos & DTS:X to include their height channels. Other surround videos need AetherEngine as the Player Engine.")
+            + L10n.text(" Headphones the system plays Spatial Audio on, such as AirPods, keep it.")
+    }
 }
 
 /// AV1 the system player can't show (no AV1 hardware: iPhones and iPads before the A17 Pro and M4, Macs before the

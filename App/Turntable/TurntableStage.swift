@@ -4,6 +4,7 @@ import Foundation
 import os
 import SceneKit
 import simd
+import TVCore
 
 /// One record on the shelf: a song in the queue.
 struct TurntableRecord: Equatable, Sendable {
@@ -19,6 +20,7 @@ struct TurntableInputs: Equatable, Sendable {
     /// The song playing: the record that belongs on the platter.
     var current: Int?
     var playing = false
+    var rotation = TurntableRotation.standard
     /// How far through the song, 0...1: where the stylus is between the lead-in and the run-out.
     var progress: Double = 0
     /// Whether the shelf is pulled out beside the deck.
@@ -106,8 +108,6 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
     /// The shelf's light category: it has lights of its own (buildLights), and the deck's don't reach it.
     private static let shelfCategory = 1 << 5
     private static let guardOpen: Float = -74.716
-    /// 33⅓ rpm, clockwise from above.
-    private static let platterSpeed: Float = -2 * .pi * (100.0 / 3.0) / 60
     /// Sleeves are drawn smaller than the deck, so the column fits beside it; a record grows as it flies to the platter.
     private static let sleeveScale: Float = 0.62
     private static let loadDuration: Float = 2.0
@@ -187,6 +187,10 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
         case unloading(String, Float)
     }
     private var phase = Deck.empty
+    /// The stage has yet to show its first record (#10323): the song already playing when the player opens
+    /// starts seated on the platter, as `take(from:)` seats it when the deck is swapped, and only a change
+    /// of song while the player is in front flies a record from its sleeve.
+    private var opening = true
     private var lidAngle: Float = 0
     private var armYaw: Float = 0
     private var armPitch: Float = 0
@@ -519,6 +523,16 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
         if turnHold > 0 { turnHold -= dt } else { turnFade = min(1, turnFade + dt / 0.3) }
         scene.rootNode.opacity = CGFloat(turnFade * turnFade * (3 - 2 * turnFade))
         let wanted = inputs.current.flatMap { inputs.records.indices.contains($0) ? inputs.records[$0].id : nil }
+        if opening, !inputs.records.isEmpty {
+            opening = false
+            if phase == .empty, let wanted {
+                phase = .seated(wanted)
+                armYaw = yaw(for: Float(inputs.progress))
+                armPitch = inputs.playing ? shape.armLowered : shape.armRaised
+                guardAngle = Self.guardOpen
+                if inputs.playing { platterVelocity = inputs.rotation.radiansPerSecond }
+            }
+        }
 
         let deckMoves = stepDeck(dt, wanted: wanted, inputs: inputs)
         let armMoves = stepArm(dt, inputs: inputs, wanted: wanted)
@@ -590,7 +604,7 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
 
         // The platter spins up quickly and runs down slowly.
         let spin = seated && inputs.playing && needleDown
-        let target = spin ? Self.platterSpeed : 0
+        let target = spin ? inputs.rotation.radiansPerSecond : 0
         platterVelocity += (target - platterVelocity) * (1 - exp(-dt * (spin ? 3.5 : 1.1)))
         // Run down to a standstill: an easing never quite gets there, and the stage would never be still.
         if abs(target - platterVelocity) < 0.002 { platterVelocity = target }
@@ -760,9 +774,8 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
     /// the ones before it fold away above and the ones after it below, edge on, so their covers show as thin strips.
     private func layoutShelf(_ dt: Float, scroll: Float, inputs: TurntableInputs, covers: [String: CGImage], coversVersion: Int) {
         let count = inputs.records.count
-        let window = 7
-        let center = Int(scroll.rounded())
-        let visible = count == 0 ? [] : Array(max(0, center - window)...min(count - 1, center + window))
+        let window = TurntableShelf.window
+        let visible = TurntableShelf.visible(scroll: scroll, count: count)
         // Sleeves out of the window go back to the pool; the pool is reused for the ones coming in.
         var spare: [SCNNode] = []
         for (index, node) in sleeves where !visible.contains(index) {
@@ -1081,7 +1094,7 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
                 armYaw = yaw(for: Float(was.inputs.progress))
                 armPitch = was.inputs.playing ? shape.armLowered : shape.armRaised
                 guardAngle = Self.guardOpen
-                if was.inputs.playing { platterVelocity = Self.platterSpeed }
+                if was.inputs.playing { platterVelocity = was.inputs.rotation.radiansPerSecond }
             }
         }
         turnFade = 0

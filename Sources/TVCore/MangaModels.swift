@@ -25,6 +25,24 @@ public struct MangaComic: Codable, Hashable, Sendable, Identifiable {
         self.tags = tags; self.description = description; self.stars = stars
     }
 
+    /// Whether every word typed is in the title, the subtitle (often the author) or a tag, ignoring
+    /// case and width: what searching Favorites, Continue Reading and Bookmarks keeps (#4720).
+    /// A word in Traditional Chinese also finds the Simplified title a source gave it, and the other
+    /// way round, as KiokuYomi searches across both scripts: both sides are compared simplified
+    /// (`TitleMatch.normalize`, which also drops punctuation), beside the spelling as typed.
+    public func matches(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        let fields = [title, subtitle] + tags
+        return words.allSatisfy { word in
+            if fields.contains(where: { $0.range(of: word, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil }) {
+                return true
+            }
+            let wanted = TitleMatch.normalize(String(word))
+            guard !wanted.isEmpty else { return false }
+            return fields.contains { TitleMatch.normalize($0).contains(wanted) }
+        }
+    }
+
     init?(_ value: Any?, source: String) {
         guard let item = value as? [String: Any], let id = MangaValue.string(item["id"]), !id.isEmpty else { return nil }
         self.init(id: id, sourceKey: source, title: MangaValue.string(item["title"]) ?? "",
@@ -69,6 +87,12 @@ public struct MangaDetails: Sendable {
     public var chapterDates: [String: Date] = [:]
     /// Every chapter in reading order.
     public var chapters: [MangaChapter] { groups.flatMap(\.chapters) }
+    /// Where each group ends in `chapters`: groups are often the same comic told twice (chapters and volumes, two
+    /// translations), so what is left to read is counted in one of them.
+    public var groupEnds: [Int] {
+        var end = 0
+        return groups.map { end += $0.chapters.count; return end }
+    }
     /// A one-shot comic: Venera reads it with `loadEp(id, null)`.
     public var isSingle: Bool { chapters.isEmpty }
 
@@ -242,6 +266,28 @@ public struct MangaSourceInfo: Sendable {
 
     public func text(_ key: String) -> String { translation[key] ?? key }
 
+    /// What the source calls its categories; nil when it has no name for them, or gives its own name, as many do: beside
+    /// the source's name that read as the same name twice (#9071).
+    public var ownCategoryTitle: String? {
+        guard let title = categoryTitle.map({ text($0).trimmingCharacters(in: .whitespacesAndNewlines) }), !title.isEmpty else { return nil }
+        let names = [name, text(name), key].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return names.contains { $0.localizedCaseInsensitiveCompare(title) == .orderedSame } ? nil : title
+    }
+
+    /// A stable identity per explore page, position for position with `explore`, for pins: the page's
+    /// type and raw title, which a source update that only reorders its pages keeps, unlike the index
+    /// pins used before. Pages declaring the same type and title are told apart by their order among
+    /// themselves, the only difference they have. A page the source renames is a new page to a pin.
+    public var explorePinIDs: [String] {
+        var seen: [String: Int] = [:]
+        return explore.map { page in
+            let base = page.type + "\u{1}" + page.title
+            let nth = seen[base, default: 0]
+            seen[base] = nth + 1
+            return nth == 0 ? base : base + "\u{1}\(nth)"
+        }
+    }
+
     /// The category options that belong on `category`'s page, in script order: the rows
     /// to show and, position for position, the values `load` receives.
     public func visibleCategoryOptions(for category: String) -> [Option] {
@@ -284,7 +330,7 @@ public struct MangaSourceInfo: Sendable {
         let comics = item["categoryComics"] as? [String: Any]
         hasCategoryComics = comics != nil
         categoryOptions = Self.options(comics?["optionList"])
-        rankingOptions = MangaValue.strings((comics?["ranking"] as? [String: Any])?["options"]).map(Self.choice)
+        rankingOptions = Self.uniqueChoices(MangaValue.strings((comics?["ranking"] as? [String: Any])?["options"]).map(Self.choice))
         let search = item["search"] as? [String: Any]
         canSearch = search != nil
         searchPaged = search?["paged"] as? Bool ?? true
@@ -315,10 +361,17 @@ public struct MangaSourceInfo: Sendable {
     private static func options(_ value: Any?) -> [Option] {
         (value as? [[String: Any]] ?? []).map { item in
             Option(type: MangaValue.string(item["type"]) ?? "select", label: MangaValue.string(item["label"]) ?? "",
-                   choices: MangaValue.strings(item["options"]).map(choice), defaultValue: MangaValue.string(item["default"]),
+                   choices: Self.uniqueChoices(MangaValue.strings(item["options"]).map(choice)), defaultValue: MangaValue.string(item["default"]),
                    defaultValues: Self.defaultValues(item["default"]),
                    showWhen: Self.categoryList(item["showWhen"]), notShowWhen: Self.categoryList(item["notShowWhen"]))
         }.filter { !$0.choices.isEmpty }
+    }
+    /// A script may list the same value twice (two labels, one value). The chips are keyed by
+    /// value in SwiftUI (`ForEach(choices, id: \.value)`), so a repeat collides there and the
+    /// selection cannot tell the rows apart either: keep the first row of each value.
+    private static func uniqueChoices(_ choices: [(value: String, text: String)]) -> [(value: String, text: String)] {
+        var seen = Set<String>()
+        return choices.filter { seen.insert($0.value).inserted }
     }
     /// A `showWhen`/`notShowWhen` category list, keeping "not declared" (nil) apart from
     /// an empty list: Venera shows an empty `showWhen` for no category at all.

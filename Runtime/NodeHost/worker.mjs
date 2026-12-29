@@ -29,6 +29,17 @@ function log(...values) {
 function thrownText(error) {
     try { return error?.stack || String(error); } catch { return error; }
 }
+// Node hands a worker's stdout and stderr to the main thread as messages, each with everything written since the last one,
+// and the host's own heap has to hold them: V8 ended the app when that heap ran out on such a message (#9249), however
+// small the worker's own heap was. So this thread writes its output itself, and nothing a bundle prints reaches the host's.
+const writeOut = fs.writeSync;
+for (const stream of [process.stdout, process.stderr]) {
+    stream._writev = null;
+    stream._write = (chunk, encoding, done) => {
+        try { typeof chunk === 'string' ? writeOut(2, chunk, null, encoding) : writeOut(2, chunk); } catch { }
+        done();
+    };
+}
 process.env.NODE_ENV = 'development'; // Fastify then skips its per-request logger
 Object.assign(console, { log, info: log, warn: log, error: log, debug: log });
 // Some bundles' handlers answer a request twice; the CatVod apps keep serving, so this does too.
@@ -76,8 +87,17 @@ const driveKeys = new Set(['quark_cookie', 'quark_service_ticket', 'uc_cookie', 
     'yingxia_tier', 'yingxia_points', 'yingxia_telegram_id', 'yingxia_skus']);
 let drives = {};
 const envFile = path.join(process.env.NODE_PATH || '.', 'yingxia-env.json');
-function ownValues() { try { return JSON.parse(fs.readFileSync(envFile, 'utf8')); } catch { return {}; } }
-function keepOwn(values) { try { fs.writeFileSync(envFile, JSON.stringify(values)); } catch (error) { log('CATPAW_ENV', error.message); } }
+// Kept while the file is unchanged: a bundle asks ENV for its values on every call (a page listing every source asks
+// hundreds of times), and each ask used to read and parse this file again. Looked at by its time and size, since a
+// republished bundle's new worker can share the file with the old one.
+let own = null, ownStamp = '';
+function stamp() { try { const s = fs.statSync(envFile); return s.mtimeMs + ':' + s.size; } catch { return ''; } }
+function ownValues() {
+    const now = stamp();
+    if (!own || now !== ownStamp) { try { own = JSON.parse(fs.readFileSync(envFile, 'utf8')); } catch { own = {}; } ownStamp = now; }
+    return own;
+}
+function keepOwn(values) { own = values; try { fs.writeFileSync(envFile, JSON.stringify(values)); ownStamp = stamp(); } catch (error) { log('CATPAW_ENV', error.message); } }
 globalThis.ENV = Object.freeze({
     get(key, fallback = '') {
         key = String(key);

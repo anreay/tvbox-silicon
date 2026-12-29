@@ -108,6 +108,14 @@ struct MusicSpiderSourcesSection: View {
         }
         if !rows.suggested.isEmpty {
             SettingsGroup(title: L10n.text("Suggested"), footer: L10n.text("Named like music sources. Add one to use its search and charts in Music.")) {
+                if rows.suggested.count > 1 {
+                    SettingsActionRow(symbol: "arrow.down.circle", title: L10n.text("Install All (%lld)", rows.suggested.count)) {
+                        withAnimation(.smooth) {
+                            store.setMediaKind(.music, for: rows.suggested.map { (site: $0.site, origin: $0.origin) })
+                        }
+                    }
+                    .accessibilityIdentifier("music.spiders.addAll")
+                }
                 ForEach(rows.suggested) { row in suggestedRow(row) }
             }
         }
@@ -160,7 +168,7 @@ struct MusicSpiderSourcesSection: View {
             Button { withAnimation(.smooth) { store.setMediaKind(.music, for: row.site, origin: row.origin) } } label: {
                 Text(L10n.text("Add")).font(.subheadline.weight(.semibold))
             }
-            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small)
+            .prominentButton().buttonBorderShape(.capsule).controlSize(.small)
             .accessibilityIdentifier("music.spiders.add." + row.site.key)
         }
         .padding(.vertical, 2)
@@ -195,28 +203,19 @@ struct MusicSourceTags: View {
 }
 
 #if !os(tvOS)
-/// A page with nothing on it yet: its artwork, what it is for, and the way to add one.
+/// A page with nothing on it yet: its artwork and what it is for.
 struct MusicSourceEmptyState: View {
     let icon: String
     let symbol: String
     let tint: Color
     let title: String
     let message: String
-    var action: (title: String, run: () -> Void)? = nil
     var body: some View {
         VStack(spacing: 10) {
             KubaiArt(artwork: icon, side: MusicSourceMetrics.hero) { IconTile(symbol: symbol, tint: tint, size: MusicSourceMetrics.hero) }
             Text(title).font(.headline)
             Text(message).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if let action {
-                Button(action: action.run) {
-                    Label(action.title, systemImage: "plus").font(.body.weight(.semibold)).foregroundStyle(.white).padding(.horizontal, 6)
-                }
-                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).tint(tint)
-                    .padding(.top, 4)
-                    .accessibilityIdentifier("music.sources.emptyAdd")
-            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 18).padding(.horizontal, 8)
@@ -361,35 +360,36 @@ struct MusicLXSourcesPageContent: View {
     private let kind = MusicSourceKind.lx
 
     // The sheet hangs on the one control that opens it: on a Group in a Form it was copied onto every section, and
-    // with two sheets bound to one switch none opened.
+    // with two sheets bound to one switch none opened. That control is the same row before and after the first source:
+    // on a button that left with the empty page, the sheet came up again, empty, once the first was added.
     var body: some View {
-        if model.sources.isEmpty {
+        let isEmpty = model.sources.isEmpty
+        if isEmpty {
             SettingsGroup {
-                addSheet(MusicSourceEmptyState(icon: kind.icon, symbol: kind.symbol, tint: kind.tint, title: L10n.text("No LX Music Sources Yet"),
-                                               message: MusicLXSourcesModel.note, action: (L10n.text("Add Source…"), { adding = true })))
+                MusicSourceEmptyState(icon: kind.icon, symbol: kind.symbol, tint: kind.tint, title: L10n.text("No LX Music Sources Yet"), message: MusicLXSourcesModel.note)
             }
         } else {
-                MusicPlayOrderLink()
-                SettingsGroup(title: L10n.text("Asked in This Order"), footer: orderNote) {
-                    ForEach(Array(model.sources.enumerated()), id: \.element.id) { index, source in
-                        card(source, order: index + 1)
-                    }
+            MusicPlayOrderLink()
+            SettingsGroup(title: L10n.text("Asked in This Order"), footer: orderNote) {
+                ForEach(Array(model.sources.enumerated()), id: \.element.id) { index, source in
+                    card(source, order: index + 1)
                 }
-                SettingsGroup(footer: MusicLXSourcesModel.note) {
-                    if model.updateCount > 0 {
-                        Button { model.updateAll() } label: {
-                            FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update All (%lld)", model.updateCount))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .formRowButton().tint(.primary).disabled(model.busy)
-                    }
-                    if let message = model.message, !adding { MusicSourceMessage(text: message, failed: model.failed) }
-                    addSheet(Button { adding = true } label: {
-                        FormLabel(symbol: "plus", tint: kind.tint, title: L10n.text("Add Source…")).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .formRowButton().tint(.primary)
-                    .accessibilityIdentifier("music.lx.add"))
+            }
+        }
+        SettingsGroup(footer: isEmpty ? nil : MusicLXSourcesModel.note) {
+            if model.updateCount > 0 {
+                Button { model.updateAll() } label: {
+                    FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update All (%lld)", model.updateCount))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .formRowButton().tint(.primary).disabled(model.busy)
+            }
+            if let message = model.message, !adding { MusicSourceMessage(text: message, failed: model.failed) }
+            addSheet(Button { adding = true } label: {
+                FormLabel(symbol: "plus", tint: kind.tint, title: L10n.text("Add Source…")).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .formRowButton().tint(.primary)
+            .accessibilityIdentifier("music.lx.add"))
         }
     }
 
@@ -551,30 +551,30 @@ struct MusicExtensionsPageContent: View {
     private let kind = MusicSourceKind.extensions
 
     var body: some View {
-        if model.items.isEmpty {
+        let isEmpty = model.items.isEmpty
+        if isEmpty {
             SettingsGroup {
-                addSheet(MusicSourceEmptyState(icon: kind.icon, symbol: kind.symbol, tint: kind.tint, title: L10n.text("No Music Extensions Yet"),
-                                               message: MusicExtensionsModel.note, action: (L10n.text("Add Extension…"), { adding = true })))
+                MusicSourceEmptyState(icon: kind.icon, symbol: kind.symbol, tint: kind.tint, title: L10n.text("No Music Extensions Yet"), message: MusicExtensionsModel.note)
             }
         } else {
-                SettingsGroup(title: L10n.text("Extensions")) {
-                    ForEach(model.items) { item in card(item) }
+            SettingsGroup(title: L10n.text("Extensions")) {
+                ForEach(model.items) { item in card(item) }
+            }
+        }
+        SettingsGroup(footer: isEmpty ? nil : MusicExtensionsModel.note) {
+            if model.updateCount > 0 {
+                Button { model.updateAll() } label: {
+                    FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update All (%lld)", model.updateCount))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                SettingsGroup(footer: MusicExtensionsModel.note) {
-                    if model.updateCount > 0 {
-                        Button { model.updateAll() } label: {
-                            FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update All (%lld)", model.updateCount))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .formRowButton().tint(.primary).disabled(model.busy)
-                    }
-                    if let message = model.message, !adding { MusicSourceMessage(text: message, failed: model.failed) }
-                    addSheet(Button { adding = true } label: {
-                        FormLabel(symbol: "plus", tint: kind.tint, title: L10n.text("Add Extension…")).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .formRowButton().tint(.primary)
-                    .accessibilityIdentifier("music.extensions.add"))
-                }
+                .formRowButton().tint(.primary).disabled(model.busy)
+            }
+            if let message = model.message, !adding { MusicSourceMessage(text: message, failed: model.failed) }
+            addSheet(Button { adding = true } label: {
+                FormLabel(symbol: "plus", tint: kind.tint, title: L10n.text("Add Extension…")).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .formRowButton().tint(.primary)
+            .accessibilityIdentifier("music.extensions.add"))
         }
     }
 
@@ -660,6 +660,15 @@ struct MusicExtensionDetail: View {
                     if !abilities.isEmpty {
                         FormLabel(symbol: "checklist", tint: MusicSourceKind.extensions.tint, title: L10n.text("Can Do"), subtitle: abilities.joined(separator: " · "))
                     }
+                    // Search this extension alone (#9161): Music search asks every enabled extension at once,
+                    // so one extension's own results couldn't be seen by themselves.
+                    if item.enabled, item.has("search") {
+                        RouteLink { MusicExtensionSearchPage(item: item) } label: {
+                            FormLabel(symbol: "magnifyingglass", tint: .blue, title: L10n.text("Search in This Extension"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .formRowButton().tint(.primary)
+                    }
                     if let origin = item.origin {
                         Button { model.update(item) } label: {
                             FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update"))
@@ -687,6 +696,45 @@ struct MusicExtensionDetail: View {
                 }
             }
         }
+    }
+}
+
+/// One extension's own search (#9161): the same search model Music uses, over a catalog of just this
+/// extension, so its results show by themselves. Tapping a song plays it with the rest as its queue.
+private struct MusicExtensionSearchPage: View {
+    let item: MusicExtension
+    @Environment(Store.self) private var store
+    @State private var query = ""
+    @State private var search: MusicSearchModel
+
+    init(item: MusicExtension) {
+        self.item = item
+        _search = State(initialValue: MusicSearchModel(catalogs: [MusicExtensionCatalog(only: item.id)]))
+    }
+
+    var body: some View {
+        List {
+            if search.busy, search.results.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(L10n.text("Searching…")).foregroundStyle(.secondary)
+                }
+            } else if search.failed {
+                Text(L10n.text("This extension didn't answer. Try again in a moment.")).foregroundStyle(.secondary)
+            } else if search.empty {
+                Text(L10n.text("No songs found.")).foregroundStyle(.secondary)
+            }
+            ForEach(search.results) { track in
+                MusicTrackRow(track: track) {
+                    let index = search.results.firstIndex(of: track) ?? 0
+                    store.music.play(MusicQueue(tracks: search.results, start: index, source: item.name))
+                }
+            }
+        }
+        .navigationTitle(item.name)
+        .searchable(text: $query, prompt: Text(L10n.text("Song or artist")))
+        .onChange(of: query) { _, text in search.search(text) }
+        .onSubmit(of: .search) { search.search(query, immediately: true) }
     }
 }
 

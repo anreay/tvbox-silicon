@@ -19,8 +19,8 @@ import Observation
     @ObservationIgnored public var onChange: (@MainActor () -> Void)?
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let order = defaults.stringArray(forKey: "tabOrder.v1") ?? []
-        let hiddenKeys = defaults.stringArray(forKey: "hiddenTabs.v1") ?? []
+        let order = defaults.packedList(forKey: "tabOrder.v1") ?? []
+        let hiddenKeys = defaults.packedList(forKey: "hiddenTabs.v1") ?? []
         orderKeys = order
         self.hiddenKeys = hiddenKeys
         orderedScopes = Self.scopes(of: order)
@@ -58,6 +58,14 @@ import Observation
         save(order: ids.map { Self.key(scope, $0) } + rest)
     }
 
+    /// Saves a new order of `ids`, the items there now, among `all`, the whole row as it stands: an item that isn't there
+    /// now keeps its place for when it comes back (a library tile with nothing in it yet, #9428).
+    public func saveOrder(scope: String, ids: [String], among all: [String]) {
+        let there = Set(ids).intersection(all)
+        var next = ids.filter(there.contains).makeIterator()
+        saveOrder(scope: scope, ids: all.map { there.contains($0) ? next.next() ?? $0 : $0 })
+    }
+
     /// Moves `id` one visible place earlier (`by: -1`) or later (`by: 1`). `current` is the row as
     /// it stands, hidden chips included; `visible` is what the row shows, so a move never swaps
     /// with a hidden chip and appears to do nothing.
@@ -82,6 +90,12 @@ import Observation
         save(hidden: hiddenKeys.filter { Self.split($0)?.scope != scope })
     }
 
+    /// Forgets the row's order and hidden chips, so it stands as it came.
+    public func reset(scope: String) {
+        save(order: orderKeys.filter { Self.split($0)?.scope != scope })
+        showAll(scope: scope)
+    }
+
     /// Keys saved under a subscription's old address, moved to its new one, as in PinnedTabs.
     public func moveOrigin(from old: URL, to new: URL) {
         func moved(_ keys: [String]) -> [String] {
@@ -102,18 +116,18 @@ import Observation
     public func adoptOrder(_ keys: [String]) {
         guard keys != orderKeys else { return }
         orderKeys = keys
-        defaults.set(keys, forKey: "tabOrder.v1")
+        defaults.set(packedList: keys, forKey: "tabOrder.v1")
     }
     public func adoptHidden(_ keys: [String]) {
         guard keys != hiddenKeys else { return }
         hiddenKeys = keys
-        defaults.set(keys, forKey: "hiddenTabs.v1")
+        defaults.set(packedList: keys, forKey: "hiddenTabs.v1")
     }
 
     private func save(order keys: [String]) {
         guard keys != orderKeys else { return }
         orderKeys = keys
-        defaults.set(keys, forKey: "tabOrder.v1")
+        defaults.set(packedList: keys, forKey: "tabOrder.v1")
         onChange?()
     }
     private func save(hidden keys: [String]) {
@@ -121,7 +135,7 @@ import Observation
         let next = keys.filter { seen.insert($0).inserted }
         guard next != hiddenKeys else { return }
         hiddenKeys = next
-        defaults.set(next, forKey: "hiddenTabs.v1")
+        defaults.set(packedList: next, forKey: "hiddenTabs.v1")
         onChange?()
     }
 }

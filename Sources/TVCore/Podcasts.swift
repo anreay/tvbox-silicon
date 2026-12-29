@@ -43,6 +43,28 @@ public struct PodcastShow: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// The order a show's episodes are listed and played in (#10296).
+public enum PodcastEpisodeOrder: String, CaseIterable, Sendable {
+    case newestFirst, oldestFirst
+
+    /// The episodes in this order. Undated ones keep the feed's order after the dated ones either way, as
+    /// the feed itself lists them newest first.
+    public func sorted(_ episodes: [PodcastEpisode]) -> [PodcastEpisode] {
+        switch self {
+        case .newestFirst: episodes
+        case .oldestFirst:
+            episodes.enumerated().sorted { lhs, rhs in
+                switch (lhs.element.published, rhs.element.published) {
+                case let (left?, right?): left == right ? lhs.offset < rhs.offset : left < right
+                case (_?, nil): true
+                case (nil, _?): false
+                case (nil, nil): lhs.offset < rhs.offset
+                }
+            }.map(\.element)
+        }
+    }
+}
+
 /// One episode of a podcast: an RSS item with a sound (or video) file attached.
 public struct PodcastEpisode: Codable, Hashable, Sendable, Identifiable {
     public var feed: URL
@@ -584,13 +606,49 @@ public final class PodcastStore: @unchecked Sendable {
 
     public func resumePosition(of episode: PodcastEpisode) -> Double? { progress[episode.id]?.resumePosition }
 
+    /// What "play a podcast" starts (#8377): the newest episode not yet played, from the recent
+    /// list New Episodes shows; nil when caught up.
+    public var nextToPlay: PodcastEpisode? { recent.first { state(of: $0) != .played } }
+
+    /// Whether a downloaded episode is deleted once it has been played (#8140).
+    public nonisolated static let deleteAfterPlayedKey = "podcast.deleteAfterPlayed"
+    public static var deleteAfterPlayed: Bool {
+        get { UserDefaults.standard.bool(forKey: deleteAfterPlayedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: deleteAfterPlayedKey) }
+    }
+
+    /// An episode came to count as played, here or on another device.
+    @ObservationIgnored public var onPlayed: (@MainActor () -> Void)?
+
+    /// The saved episodes among `downloads` played since they were saved, without the one `playing`. One saved again after
+    /// it was played, to hear once more, stays until it has been.
+    public func playedDownloads(in downloads: [MusicDownload], playing: String?) -> [String] {
+        downloads.filter { item in
+            guard item.status == .completed, let key = item.track.source?.podcastKey, key != playing,
+                  let place = progress[key], place.played else { return false }
+            return place.updated > item.finished ?? item.created
+        }.map(\.id)
+    }
+
+    /// How many episodes Download Latest Unplayed Episodes takes at once.
+    public nonisolated static let bulkDownloads = 10
+    /// The newest episodes not played yet, for that button.
+    public func latestUnplayed(_ episodes: [PodcastEpisode]) -> [PodcastEpisode] {
+        Array(episodes.filter { state(of: $0) != .played }
+            .sorted { ($0.published ?? .distantPast) > ($1.published ?? .distantPast) }.prefix(Self.bulkDownloads))
+    }
+
     /// Where listening to an episode is, as the player reports it every few seconds.
     public func record(_ key: String, position: Double, duration: Double) {
         let value = PodcastProgress.listened(position: position, duration: duration)
+        let wasPlayed = progress[key]?.played ?? false
+        // Back at its start when it has ended, an episode is still played: until it is really heard again.
+        if wasPlayed, !value.played, value.position < PodcastProgress.resumeFloor { return }
         if let old = progress[key], old.played == value.played, abs(old.position - value.position) < 1, old.duration == value.duration { return }
         progress[key] = value
         store?.save(progress: [key: value])
         onProgressChange?()
+        if value.played && !wasPlayed { onPlayed?() }
     }
 
     public func setPlayed(_ played: Bool, _ episodes: [PodcastEpisode]) {
@@ -602,6 +660,7 @@ public final class PodcastStore: @unchecked Sendable {
         progress.merge(changed) { _, new in new }
         store?.save(progress: changed)
         onProgressChange?()
+        if played { onPlayed?() }
     }
 
     // MARK: iCloud sync

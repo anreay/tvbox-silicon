@@ -1,8 +1,39 @@
 import SwiftUI
 import TVCore
 #if !os(tvOS)
+import CryptoKit
 import UniformTypeIdentifiers
+import WebKit
 #endif
+
+/// Comic Sources › Manga Page: which rows of the reader's own comics the page shows (#9804, #6857).
+private struct MangaPageRowsGroup: View {
+    @StoredSetting(MangaPageRows.historyKey) private var showsHistory = true
+    @StoredSetting(MangaPageRows.favoritesKey) private var showsFavorites = true
+    private static var footer: String { L10n.text("Hiding a row here only takes it off the Manga page. Reading history and favorites are kept, and favorites stay on the Favorites page.") }
+
+    var body: some View {
+        #if os(tvOS)
+        SettingsGroup(title: L10n.text("Manga Page"), footer: Self.footer) {
+            TVSettingsToggle(title: L10n.text("Continue Reading"), isOn: $showsHistory)
+            TVSettingsToggle(title: L10n.text("Favorites"), isOn: $showsFavorites)
+        }
+        #else
+        Section {
+            Toggle(isOn: $showsHistory) {
+                FormLabel(symbol: "book.fill", tint: Brand.amber, title: L10n.text("Continue Reading"))
+            }
+            .settingsSwitch()
+            .accessibilityIdentifier("mangaSources.showsHistory")
+            Toggle(isOn: $showsFavorites) {
+                FormLabel(symbol: "heart.fill", tint: Brand.rose, title: L10n.text("Favorites"))
+            }
+            .settingsSwitch()
+            .accessibilityIdentifier("mangaSources.showsFavorites")
+        } header: { Text(L10n.text("Manga Page")) } footer: { Text(Self.footer) }
+        #endif
+    }
+}
 
 /// Installed comic sources, the source lists they come from, and adding one by its address.
 struct MangaSourcesView: View {
@@ -19,6 +50,12 @@ struct MangaSourcesView: View {
     /// What updating an installed source from its address came to, under the Installed list.
     @State private var updateMessage: String?
     @State private var filter = ""
+    #if !os(tvOS)
+    @State private var selecting = false
+    @State private var selected = Set<MangaInstalledSource>()
+    @State private var confirmingRemoval = false
+    @State private var selectionGeneration = 0
+    #endif
     private let failures = RefreshFailures.shared
 
     private var canUpdate: Bool { store.sources.contains { $0.origin != nil && !$0.isKomga } }
@@ -50,15 +87,23 @@ struct MangaSourcesView: View {
                      subtitle: L10n.text("Comic sources are Venera scripts (.js), TVBox Python spiders (.py) or Tachiyomi/Mihon extensions (.jar). Each one reads a website; the website's content is its own."),
                      wide: true) {
             SettingsGroup(title: L10n.text("Installed"),
-                          footer: store.sources.isEmpty ? L10n.text("No comic sources yet. Open a comic source list in Subscriptions and install the sources you want.") : updateMessage) {
+                          footer: store.sources.isEmpty ? nil : updateMessage) {
+                if store.sources.isEmpty {
+                    // The page's only focusable row: with none, Back left the app (#10493).
+                    Button {} label: { TVSettingsRowLabel(title: L10n.text("No comic sources yet. Open a comic source list in Subscriptions and install the sources you want.")) }.buttonStyle(TVReadingRowStyle())
+                }
                 if canUpdate {
                     TVSettingsAction(title: L10n.text("Refresh All"), busy: working, action: updateAll).disabled(working)
+                }
+                if !store.sources.isEmpty {
+                    TVSettingsLink(title: L10n.text("Check Comic Sources"),
+                                   value: MangaSourceCheck.shared.summary(store.sources)) { MangaSourceCheckView() }
                 }
                 TVSettingsColumns { ForEach(store.sources) { source in
                     let failure = failures.failure(.comicSource, source.key)
                     RouteLink { MangaSourceSettingsView(key: source.key) } label: {
                         TVSettingsRowLabel(title: source.name, detail: source.version.isEmpty ? nil : source.version,
-                                           value: failure?.reason ?? (MangaSources.shared.hasAccount(source) ? L10n.text("Signed In") : nil),
+                                           value: failure?.reason ?? (store.hiddenSourceKeys.contains(source.key) ? L10n.text("Hidden") : MangaSources.shared.hasAccount(source) ? L10n.text("Signed In") : nil),
                                            warning: failure != nil, chevron: true)
                     }
                     .glassRow()
@@ -97,11 +142,13 @@ struct MangaSourcesView: View {
                 TVSettingsAction(title: L10n.text("Add"), busy: working, action: addKomga)
                     .disabled(komgaAddress.trimmingCharacters(in: .whitespaces).isEmpty || working)
             }
+            MangaPageRowsGroup()
             // The reader on the TV has no menu of its own. Split Wide Pages isn't here: a TV is never a portrait screen.
             SettingsGroup(title: L10n.text("Comic Reader"), footer: L10n.text("Crops the blank paper around each page so the picture fills the screen.")
                            + (MangaPageUpscaling.available ? " " + L10n.text("Upscale Pages sharpens pages smaller than the screen with Anime4K or Waifu2x.") : "")) {
                 TVSettingsToggle(title: L10n.text("Trim Margins"), isOn: $store.trimsMargins)
                 TVMangaUpscalingRow()
+                TVMangaColoringRow()
             }
         }
         .onAppear { store.reloadSources() }
@@ -129,45 +176,79 @@ struct MangaSourcesView: View {
                     SettingsActionRow(symbol: "arrow.clockwise", title: L10n.text("Refresh All"), busy: working, action: updateAll)
                         .disabled(working)
                 }
+                if !store.sources.isEmpty {
+                    RouteLink { MangaSourceCheckView() } label: {
+                        FormLabel(symbol: "checklist", tint: .purple, title: L10n.text("Check Comic Sources"),
+                                  subtitle: MangaSourceCheck.shared.summary(store.sources))
+                    }
+                    .accessibilityIdentifier("mangaSources.check")
+                }
                 if store.sources.isEmpty {
                     Text(L10n.text("No comic sources yet. Open a comic source list in Subscriptions and install the sources you want.")).foregroundStyle(.secondary)
                 } else if shown.isEmpty {
                     Text(L10n.text("No results")).foregroundStyle(.secondary)
                 }
+                if !shown.isEmpty || selecting {
+                    SettingsActionRow(symbol: "checklist", tint: .purple, title: L10n.text(selecting ? "Done" : "Select")) {
+                        withAnimation(ContinuousMotion.rows) { selecting.toggle(); selected.removeAll() }
+                        selectionGeneration = store.generation
+                    }
+                    .disabled(working)
+                    if selecting {
+                        SettingsActionRow(symbol: "checkmark.circle", tint: .green, title: L10n.text("Select All")) { selected = Set(shown) }
+                            .disabled(working)
+                        SettingsActionRow(symbol: "trash", title: L10n.text("Delete selected (%lld)", shown.filter { selected.contains($0) }.count), destructive: true) {
+                            confirmingRemoval = true
+                        }
+                        .disabled(!shown.contains { selected.contains($0) } || working)
+                    }
+                }
                 ForEach(shown) { source in
-                    RouteLink { MangaSourceSettingsView(key: source.key) } label: {
-                        HStack {
-                            let failure = failures.failure(.comicSource, source.key)
-                            FormLabel(symbol: "book.closed.fill", tint: .orange, title: source.name,
-                                      subtitle: failure?.reason ?? (source.version.isEmpty ? source.key : "\(source.key) · \(source.version)"),
-                                      warning: failure != nil)
-                            Spacer()
-                            if MangaSources.shared.hasAccount(source) {
-                                Image(systemName: "person.crop.circle.badge.checkmark").foregroundStyle(.secondary)
-                                    .accessibilityLabel(L10n.text("Signed In"))
+                    if selecting {
+                        Button {
+                            if !selected.insert(source).inserted { selected.remove(source) }
+                        } label: {
+                            Label(source.name, systemImage: selected.contains(source) ? "checkmark.circle.fill" : "circle")
+                        }
+                        .disabled(working)
+                        .accessibilityAddTraits(selected.contains(source) ? [.isSelected] : [])
+                    } else {
+                        RouteLink { MangaSourceSettingsView(key: source.key) } label: {
+                            HStack {
+                                let failure = failures.failure(.comicSource, source.key)
+                                FormLabel(symbol: "book.closed.fill", tint: .orange, title: source.name,
+                                          subtitle: failure?.reason ?? (store.hiddenSourceKeys.contains(source.key) ? L10n.text("Hidden") + " · " : "")
+                                            + (source.version.isEmpty ? source.key : "\(source.key) · \(source.version)"),
+                                          warning: failure != nil)
+                                Spacer()
+                                if MangaSources.shared.hasAccount(source) {
+                                    Image(systemName: "person.crop.circle.badge.checkmark").foregroundStyle(.secondary)
+                                        .accessibilityLabel(L10n.text("Signed In"))
+                                }
                             }
                         }
-                    }
-                    #if !os(tvOS)
-                    .contextMenu {
-                        // A source installed by address (or from a list) can be fetched again from where it
-                        // came from; install replaces it in place, keeping its settings and place in the list.
-                        // Pasted or imported sources have no origin, so they offer no update.
-                        if source.origin != nil, !source.isKomga {
-                            Button(L10n.text("Update")) { update(source) }
-                                .disabled(working)
+                        #if !os(tvOS)
+                        .contextMenu {
+                            // A source installed by address (or from a list) can be fetched again from where it
+                            // came from; install replaces it in place, keeping its settings and place in the list.
+                            // Pasted or imported sources have no origin, so they offer no update.
+                            if source.origin != nil, !source.isKomga {
+                                Button(L10n.text("Update")) { update(source) }
+                                    .disabled(working)
+                            }
+                            Button(L10n.text("Remove"), role: .destructive) { Task { await store.remove(source.key) } }
                         }
-                        Button(L10n.text("Remove"), role: .destructive) { Task { await store.remove(source.key) } }
+                        #endif
+                        .disabled(working)
                     }
-                    #endif
                 }
                 #if !os(tvOS)
-                .onDelete { offsets in
+                .onDelete(perform: selecting || working ? nil : { offsets in
                     let keys = offsets.map { shown[$0].key }
                     Task { for key in keys { await store.remove(key) } }
-                }
+                })
                 // Reordering is by the full list's places, so it waits until the filter is cleared.
-                .onMove(perform: filter.isEmpty ? { offsets, destination in store.move(offsets, destination) } : nil)
+                .onMove(perform: !selecting && !working && filter.isEmpty ? { offsets, destination in store.move(offsets, destination) } : nil)
                 #endif
             } header: { Text(L10n.text("Installed")) } footer: {
                 #if !os(tvOS)
@@ -175,6 +256,8 @@ struct MangaSourcesView: View {
                 if filter.isEmpty, store.sources.count > 1 { Text(L10n.text("Drag to reorder. Search lists sources in this order.")) }
                 #endif
             }
+
+            if filter.isEmpty { MangaPageRowsGroup() }
 
             if !shownRepositories.isEmpty {
                 Section {
@@ -242,6 +325,14 @@ struct MangaSourcesView: View {
                 Text(L10n.text("A Komga server's libraries become categories and its series comics. An address without a scheme uses HTTPS; an http:// address sends the account unencrypted. Leave Account empty to use an API key as the password. The account is kept in the Keychain, for this profile and server only."))
             }
         }
+        .onChange(of: filter) { _, _ in selected.removeAll(); confirmingRemoval = false }
+        .onChange(of: store.generation) { _, _ in
+            selecting = false; selected.removeAll(); confirmingRemoval = false
+        }
+        .confirmationDialog(L10n.text("Delete %lld selected items?", shown.filter { selected.contains($0) }.count), isPresented: $confirmingRemoval, titleVisibility: .visible) {
+            Button(L10n.text("Remove"), role: .destructive) { removeSelected() }
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        }
         .pageSearchable(text: $filter, prompt: L10n.text("Filter comic sources"))
         .screenTitle(L10n.text("Comic Sources"))
         .onAppear { store.reloadSources() }
@@ -256,6 +347,24 @@ struct MangaSourcesView: View {
             case .success: message = L10n.text("Import failed: %@", L10n.text("No file was handed over."))
             case .failure(let error as CocoaError) where error.code == .userCancelled: break
             case .failure(let error): message = L10n.text("Import failed: %@", error.localizedDescription)
+            }
+        }
+    }
+    private func removeSelected() {
+        guard !working, selectionGeneration == store.generation else { return }
+        let pending = shown.filter { selected.contains($0) }
+        guard !pending.isEmpty else { return }
+        let profile = MangaSources.shared.root
+        let generation = store.generation
+        working = true
+        Task {
+            defer { working = false; selecting = false; selected.removeAll() }
+            for source in pending {
+                guard !Task.isCancelled, store.generation == generation,
+                      MangaSources.shared.root == profile else { break }
+                // If the source was replaced meanwhile, leave the replacement untouched.
+                guard MangaSources.shared.installed(source.key) == source else { continue }
+                await store.remove(source.key, profile: profile)
             }
         }
     }
@@ -363,11 +472,17 @@ struct MangaRepositoryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [MangaRepositoryEntry]?
     @State private var failure: String?
+    @State private var refreshing = false
     @State private var busy: Set<String> = []
     @State private var errors: [String: String] = [:]
     @State private var filter = ""
     /// The language the list is filtered to (#8387); empty shows every language.
     @State private var language = ""
+    #if !os(tvOS)
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var selectionGeneration = 0
+    #endif
 
     private var shown: [MangaRepositoryEntry] {
         (entries ?? []).filter { entry in
@@ -432,7 +547,8 @@ struct MangaRepositoryView: View {
                     }
                     TVSettingsColumns { ForEach(shown) { tvRow($0) } }
                 }
-                SettingsGroup {
+                SettingsGroup(footer: failure) {
+                    TVSettingsAction(title: L10n.text("Refresh List"), busy: refreshing) { refresh() }.disabled(refreshing)
                     TVSettingsAction(title: L10n.text("Remove Source List"), destructive: true) { store.removeRepository(url); dismiss() }
                 }
             } else if entries != nil {
@@ -499,14 +615,44 @@ struct MangaRepositoryView: View {
                     if shown.isEmpty {
                         Text(L10n.text("No results")).foregroundStyle(.secondary)
                     }
-                    if missing.count > 1 {
+                    if !selecting, missing.count > 1 {
                         SettingsActionRow(symbol: "arrow.down.circle", title: L10n.text("Install All (%lld)", missing.count), busy: !busy.isEmpty) {
                             installAll()
                         }
                         .disabled(!busy.isEmpty)
                         .accessibilityIdentifier("manga.repository.installAll")
                     }
-                    ForEach(shown) { entry in row(entry) }
+                    if !missing.isEmpty || selecting {
+                        SettingsActionRow(symbol: "checklist", tint: .purple, title: L10n.text(selecting ? "Done" : "Select")) {
+                            withAnimation(ContinuousMotion.rows) { selecting.toggle(); selected.removeAll() }
+                            selectionGeneration = store.generation
+                        }
+                        .disabled(!busy.isEmpty)
+                        if selecting {
+                            SettingsActionRow(symbol: "checkmark.circle", tint: .green, title: L10n.text("Select All")) { selected = Set(missing.map(\.id)) }
+                                .disabled(!busy.isEmpty)
+                            SettingsActionRow(symbol: "arrow.down.circle", title: L10n.text("Install") + " (\(missing.filter { selected.contains($0.id) }.count))") {
+                                guard selectionGeneration == store.generation else { return }
+                                installAll(missing.filter { selected.contains($0.id) })
+                                withAnimation(ContinuousMotion.rows) { selecting = false; selected.removeAll() }
+                            }
+                            .disabled(!busy.isEmpty || !missing.contains { selected.contains($0.id) })
+                        }
+                    }
+                    ForEach(shown) { entry in
+                        if selecting {
+                            if entry.installable && !isInstalled(entry) {
+                                Button {
+                                    if !selected.insert(entry.id).inserted { selected.remove(entry.id) }
+                                } label: {
+                                    Label(entry.name, systemImage: selected.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                                }
+                                .accessibilityAddTraits(selected.contains(entry.id) ? [.isSelected] : [])
+                            } else {
+                                row(entry).disabled(true)
+                            }
+                        } else { row(entry) }
+                    }
                     if entries.contains(where: { ["jar", "apk"].contains($0.address.pathExtension.lowercased()) }) {
                         Section {
                             Text(L10n.text("Tachiyomi/Mihon extensions run in Yingxia's plugin runtime; each source inside one installs as its own entry. An extension with no JAR build cannot be installed."))
@@ -514,9 +660,14 @@ struct MangaRepositoryView: View {
                         }
                     }
                     Section {
+                        SettingsActionRow(symbol: "arrow.clockwise", title: L10n.text("Refresh List"), busy: refreshing) { refresh() }
+                            .disabled(refreshing)
                         SettingsActionRow(symbol: "trash", title: L10n.text("Remove Source List"), destructive: true) {
                             store.removeRepository(url); dismiss()
                         }
+                        .disabled(!busy.isEmpty || selecting)
+                    } footer: {
+                        if let failure { Text(failure) }
                     }
                 }
                     .pageSearchable(text: $filter, prompt: L10n.text("Filter comic sources"))
@@ -528,6 +679,9 @@ struct MangaRepositoryView: View {
                 }
             } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
+        .onChange(of: language) { _, _ in selected.removeAll() }
+        .onChange(of: filter) { _, _ in selected.removeAll() }
+        .onChange(of: store.generation) { _, _ in selecting = false; selected.removeAll() }
         .screenTitle(MangaSources.title(of: url))
         .task { if entries == nil { await load() } }
     }
@@ -588,14 +742,19 @@ struct MangaRepositoryView: View {
     /// Installs `missing` one after another, so a list of dozens doesn't open dozens of downloads at once.
     /// The whole run belongs to the profile it was started in (#8333): switching profile part-way stops
     /// it quietly instead of installing the rest into the new profile.
-    private func installAll() {
-        let pending = missing
+    private func installAll(_ selectedEntries: [MangaRepositoryEntry]? = nil) {
+        guard busy.isEmpty else { return }
+        let pending = selectedEntries ?? missing
         let profile = MangaSources.shared.root
+        let generation = store.generation
         busy.formUnion(pending.map(\.id))
         Task {
             defer { busy.subtract(pending.map(\.id)) }
             for entry in pending {
+                guard !Task.isCancelled, store.generation == generation,
+                      MangaSources.shared.root == profile else { break }
                 errors[entry.id] = nil
+                guard !isInstalled(entry) else { busy.remove(entry.id); continue }
                 do { try await store.install(entry, profile: profile) }
                 catch is CancellationError { break }
                 catch { errors[entry.id] = error.mangaMessage }
@@ -617,6 +776,18 @@ struct MangaRepositoryView: View {
         do { entries = try await MangaSources.shared.entries(of: url) }
         catch { failure = error.mangaMessage }
     }
+
+    /// Re-downloads this list in place, as the novel source list page does: the shown
+    /// entries, filter and selection stay until the fresh list lands, and a failure
+    /// keeps the old list with the reason under it.
+    private func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        Task {
+            await load()
+            refreshing = false
+        }
+    }
 }
 
 /// One source: its settings, its account, and removing it.
@@ -632,6 +803,9 @@ struct MangaSourceSettingsView: View {
     @State private var working = false
     @State private var message: String?
     @State private var revision = 0
+    #if !os(tvOS)
+    @State private var website: MangaSignInPage?
+    #endif
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -743,7 +917,7 @@ struct MangaSourceSettingsView: View {
                         ForEach(info.settings, id: \.key) { setting in settingRow(setting, info: info) }
                     }
                 }
-                if info.canSignIn || !info.cookieFields.isEmpty { accountSection(info) }
+                if info.canSignIn || !info.cookieFields.isEmpty || info.signInPage != nil { accountSection(info) }
             } else if let failure {
                 Section { Text(failure).foregroundStyle(.secondary) }
             } else {
@@ -772,6 +946,12 @@ struct MangaSourceSettingsView: View {
         }
         .screenTitle(store.name(of: key))
         .task(id: revision) { await loadInfo() }
+        .sheet(item: $website) { page in
+            MangaWebSignIn(key: key, name: store.name(of: key), page: page.url,
+                           cookieFields: info?.cookieFields ?? []) {
+                signedIn = true; message = L10n.text("Signed in.")
+            }
+        }
     }
     #endif
 
@@ -840,7 +1020,12 @@ struct MangaSourceSettingsView: View {
             if signedIn {
                 FormLabel(symbol: "checkmark.circle.fill", tint: .green, title: L10n.text("Signed In"))
                 SettingsActionRow(symbol: "rectangle.portrait.and.arrow.right", title: L10n.text("Sign Out"), destructive: true) {
-                    Task { await MangaRuntime.shared.signOut(key); signedIn = false; message = nil }
+                    Task {
+                        await MangaRuntime.shared.signOut(key)
+                        await MangaWebSignIn.clearSession(for: key)
+                        if let page = info.signInPage, let url = URL(string: page) { MangaCookieJar.shared.remove(for: url) }
+                        signedIn = false; message = nil
+                    }
                 }
             } else {
                 if info.canSignIn {
@@ -869,7 +1054,9 @@ struct MangaSourceSettingsView: View {
                     .disabled(cookies.contains(where: \.isEmpty) || working)
                 }
                 if let page = info.signInPage, let url = URL(string: page) {
-                    Link(destination: url) { FormActionLabel(symbol: "safari", title: L10n.text("Open the Website to Sign Up")) }
+                    SettingsActionRow(symbol: "safari", title: L10n.text("Sign In on the Website")) {
+                        website = MangaSignInPage(url: url)
+                    }
                 }
             }
         } header: { Text(L10n.text("Account")) } footer: {
@@ -890,6 +1077,132 @@ struct MangaSourceSettingsView: View {
         }
     }
 }
+
+#if !os(tvOS)
+private struct MangaSignInPage: Identifiable { let url: URL; var id: String { url.absoluteString } }
+
+/// A comic source's sign-in page in a sheet, as a book source's is: the reader passes the
+/// site's own checks (Cloudflare, a captcha) on the page, and Done keeps the site's cookies
+/// in the jar the source's requests read (#10508). Opening the page in Safari kept them there.
+private struct MangaWebSignIn: View {
+    let key: String
+    let name: String
+    let page: URL
+    let cookieFields: [String]
+    let signedIn: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var webView: WKWebView?
+    @State private var saving = false
+    @State private var failure: String?
+
+    private static var stores: [String: WKWebsiteDataStore] = [:]
+
+    private static func dataStore(for key: String) -> WKWebsiteDataStore {
+        if let store = stores[key] { return store }
+        let bytes = Array(SHA256.hash(data: Data(key.utf8)).prefix(16))
+        let identifier = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                                     bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+        let store = WKWebsiteDataStore(forIdentifier: identifier)
+        stores[key] = store
+        return store
+    }
+
+    static func clearSession(for key: String) async {
+        let store = dataStore(for: key)
+        await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        stores[key] = nil
+    }
+
+    private func open() async {
+        guard webView == nil else { return }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = Self.dataStore(for: key)
+        // What an earlier sign-in kept, so the page opens as the reader left it.
+        let store = configuration.websiteDataStore.httpCookieStore
+        let existing = await store.allCookies()
+        for cookie in MangaCookieJar.shared.cookies(for: page)
+        where !existing.contains(where: { $0.name == cookie.name && $0.domain == cookie.domain && $0.path == cookie.path }) {
+            await store.setCookie(cookie)
+        }
+        guard !Task.isCancelled else { return }
+        webView = WKWebView(frame: .zero, configuration: configuration)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let webView { MangaSignInBrowser(webView: webView, page: page) }
+                else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            }
+                .overlay(alignment: .bottom) { if let failure { Text(failure).font(.footnote).padding(10).background(.regularMaterial, in: Capsule()).padding() } }
+                .navigationTitle(L10n.text("Sign In to %@", name))
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() }.disabled(saving) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("Done")) { Task { await keep() } }.disabled(webView == nil || saving)
+                    }
+                }
+        }
+        .task { await open() }
+        .interactiveDismissDisabled(saving)
+        #if os(macOS)
+        .frame(minWidth: 520, idealWidth: 720, minHeight: 600, idealHeight: 760)
+        #endif
+    }
+
+    private func keep() async {
+        guard let webView, !saving else { return }
+        saving = true
+        defer { saving = false }
+        // Only the login site's own cookies, the same filter a book source's sign-in uses.
+        guard let host = page.host() else { failure = L10n.text("Not signed in yet."); return }
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+            .filter { NovelSignInCookies.applies(cookieDomain: $0.domain, pageHost: host) }
+        guard !cookies.isEmpty else { failure = L10n.text("Not signed in yet."); return }
+        let agent = try? await webView.evaluateJavaScript("navigator.userAgent") as? String
+        do {
+            try await MangaRuntime.shared.signInOnWebsite(key, cookies: cookies, cookieFields: cookieFields, userAgent: agent)
+            signedIn()
+            dismiss()
+        } catch { failure = error.mangaMessage }
+    }
+}
+
+#if os(iOS)
+private typealias MangaBrowserRepresentable = UIViewRepresentable
+#else
+private typealias MangaBrowserRepresentable = NSViewRepresentable
+#endif
+
+private struct MangaSignInBrowser: MangaBrowserRepresentable {
+    let webView: WKWebView
+    let page: URL
+    final class Coordinator: NSObject, WKUIDelegate {
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
+            return nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    #if os(iOS)
+    func makeUIView(context: Context) -> WKWebView { make(context.coordinator) }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+    #else
+    func makeNSView(context: Context) -> WKWebView { make(context.coordinator) }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+    #endif
+    private func make(_ coordinator: Coordinator) -> WKWebView {
+        webView.uiDelegate = coordinator
+        webView.load(URLRequest(url: page))
+        return webView
+    }
+}
+#endif
 
 /// A text setting, saved when editing ends rather than on every key.
 private struct MangaSettingField: View {

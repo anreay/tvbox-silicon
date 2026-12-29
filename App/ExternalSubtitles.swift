@@ -35,7 +35,7 @@ import UniformTypeIdentifiers
         }
         var title: String {
             let language = language
-            guard !language.isEmpty, let named = Locale.current.localizedString(forIdentifier: language) else { return name }
+            guard !language.isEmpty, let named = L10n.locale.localizedString(forIdentifier: language) else { return name }
             return "\(named) · \(name)"
         }
         var priority: SubtitlePriority.Descriptor?
@@ -143,7 +143,7 @@ import UniformTypeIdentifiers
         }
         headers = channel.headers
         scope = channel.historyContext?.id ?? channel.skipScope
-        episode = channel.historyContext?.episodeID
+        episode = SubtitleFileChoiceStore.episode(id: channel.historyContext?.episodeID, name: channel.historyContext?.episodeName)
         source = channel.historyContext?.trackChoiceSource
         preferredLanguage = SubtitleChoice.language(for: scope, source: source)?.language
         timing = SubtitleTimingStore.load(scope: scope)
@@ -152,15 +152,27 @@ import UniformTypeIdentifiers
         cues?.timing = timing
         let included = Remux.subtitleSources(url)
         streamedSources = included
-        // The title names the episode ("第02集", "S01E02") more often than a drive's address does.
-        let file = channel.url.lastPathComponent.removingPercentEncoding ?? channel.url.lastPathComponent
-        let video = SubtitleMatch.episode(channel.name) != nil || file.isEmpty ? channel.name : file
+        let video = SubtitleMatch.videoName(for: channel)
         self.video = video
-        // A Cloud Files video started without its folder's listing (Continue Watching, a favorite): its subtitle
-        // files are looked for now.
-        if channel.subtitles.isEmpty, channel.historyContext?.sourceKey == CloudFiles.sourceKey {
+        // A video cached before its source's subtitles were kept asks for them once, without delaying playback.
+        if channel.url.scheme == DownloadLibrary.scheme, channel.subtitles.isEmpty {
+            let active = generation
             Task { [weak self] in
-                let found = await CloudFiles.subtitles(beside: channel)
+                let found = await DownloadLibrary.shared.fetchSubtitlesIfNeeded(for: channel.url)
+                guard let self, self.generation == active, !found.isEmpty else { return }
+                self.offer(found, automatic: true)
+            }
+        }
+        // A Cloud Files video started without its folder's listing (Continue Watching, a favorite): its subtitle
+        // files are looked for now. One opened from the listing already carries the folder's own, but not any
+        // kept in a `Subs` or `字幕` subfolder (#8779): those are looked for too, or a single subtitle beside
+        // the episodes would hide every one in the subfolder.
+        // A drive's own source never lists them (#10164).
+        if let key = channel.historyContext?.sourceKey, key == CloudFiles.sourceKey || CloudFilesSource.drive(sourceKey: key) != nil {
+            let listed = !channel.subtitles.isEmpty
+            Task { [weak self] in
+                let found = listed ? await CloudFiles.subtitlesInSubfolders(beside: channel)
+                                   : await CloudFiles.subtitles(beside: channel)
                 guard let self, self.generation == current, !found.isEmpty else { return }
                 self.offer(SubtitleMatch.candidates(found, video: video), automatic: true)
             }
@@ -219,6 +231,7 @@ import UniformTypeIdentifiers
     /// the secondary slot, including one already showing there.
     func playing(_ url: URL) {
         streamedSources = Remux.subtitleSources(url)
+        generated.moved(to: url)
         if let selected, let entry = entries.first(where: { $0.id == selected }), isStreamed(entry) {
             self.selected = nil
             show(in: .primary)
@@ -300,6 +313,13 @@ import UniformTypeIdentifiers
         guard selected != nil else { return }
         selected = nil
         show(in: .primary)
+    }
+
+    /// The viewer picked one of the video's own subtitles, or Off, in the player's menu: the file kept for the show
+    /// is no longer the pick (#6044, #8637).
+    func viewerChoseNative() {
+        nativeChosen()
+        SubtitleFileChoiceStore.remember(nil, for: scope, episode: episode)
     }
 
     func retry(_ id: String, in slot: Slot = .primary) {
@@ -443,31 +463,63 @@ import UniformTypeIdentifiers
     /// source said about the file is kept, not its address: those are often signed and short-lived, so the file is
     /// asked for through its source again, as a search would.
     private func restoreFileChoice() {
-        guard let candidate = SubtitleFileChoiceStore.choice(for: scope, episode: episode) else { return }
+        guard let candidate = SubtitleFileChoiceStore.choice(for: scope, episode: episode) else {
+            reuseSourceChoice()
+            return
+        }
         let active = generation
         Task { [weak self] in
             let sources = await SubtitleSourceLibrary.shared.searchSources()
             guard let self, self.generation == active, !Task.isCancelled,
                   let source = sources.first(where: { $0.provider.manifest.id == candidate.provider }) else { return }
-            // A file the source offers beside the video is already listed, and loading: choosing it is all that is left.
-            if self.entries.contains(where: { $0.id == candidate.id && $0.document != nil }) {
-                self.select(candidate.id)
-                return
-            }
-            if let index = self.entries.firstIndex(where: { $0.id == candidate.id }) {
-                self.entries[index].state = .loading
-            } else {
-                // The pick is one file more than a source's own offer, so it is added past the source's limit.
-                self.entries.append(Entry(id: candidate.id, name: candidate.title, imported: true, state: .loading, candidate: candidate))
-            }
             Diagnostics.shared.record(.info, "subtitles", "kept file provider=\(candidate.provider) language=\(candidate.language)")
-            let revision = self.intendSelection(in: .primary)
-            self.retries[candidate.id] = Task { [weak self] in
-                let result = await Self.fetch(candidate, from: source)
-                guard let self, self.generation == active, !Task.isCancelled else { return }
-                self.retries[candidate.id] = nil
-                self.finish(candidate.id, result, selection: (.primary, revision))
-            }
+            self.fetchKept(candidate, from: source)
+        }
+    }
+
+    /// Lists `candidate`, fetches it and shows it, unless another subtitle is chosen meanwhile.
+    private func fetchKept(_ candidate: SubtitleCandidate, from source: SubtitleSearchSource) {
+        // A file the source offers beside the video is already listed, and loading: choosing it is all that is left.
+        if entries.contains(where: { $0.id == candidate.id && $0.document != nil }) { select(candidate.id); return }
+        if let index = entries.firstIndex(where: { $0.id == candidate.id }) {
+            entries[index].state = .loading
+        } else {
+            // The pick is one file more than a source's own offer, so it is added past the source's limit.
+            entries.append(Entry(id: candidate.id, name: candidate.title, imported: true, state: .loading, candidate: candidate))
+        }
+        let active = generation, revision = intendSelection(in: .primary)
+        retries[candidate.id] = Task { [weak self] in
+            let result = await Self.fetch(candidate, from: source)
+            guard let self, self.generation == active, !Task.isCancelled else { return }
+            self.retries[candidate.id] = nil
+            self.finish(candidate.id, result, selection: (.primary, revision))
+        }
+    }
+
+    /// No pick kept for this episode, but one for an earlier episode of the show (#8637): ask that same
+    /// source for this episode (the hint already names its season and episode) and take its best file in
+    /// the language picked before, so the viewer does not search and try results again every episode.
+    /// Nothing is shown or said when the source has no match for this episode, and a subtitle chosen
+    /// meanwhile stays.
+    private func reuseSourceChoice() {
+        guard let previous = SubtitleFileChoiceStore.latestChoice(for: scope, excluding: episode),
+              let hint, hint.episode != nil else { return }
+        let active = generation, before = selectionRevisions[.primary]
+        Task { [weak self] in
+            let sources = await SubtitleSourceLibrary.shared.searchSources()
+            guard let self, self.generation == active, self.selectionRevisions[.primary] == before,
+                  let source = sources.first(where: { $0.provider.manifest.id == previous.provider }) else { return }
+            // The catalog's match may have named the season since this episode began; ask with that hint.
+            var asked = self.hint ?? hint
+            guard asked.episode != nil else { return }
+            if !previous.language.isEmpty { asked.languages = [previous.language] }
+            let progress = await SubtitleSearch.shared.results(asked, sources: [source],
+                                                                within: SubtitleSearchPolicy.timeLimit())
+            guard self.generation == active, self.selectionRevisions[.primary] == before,
+                  let match = SubtitleFileChoiceStore.match(in: progress.candidates, continuing: previous, hint: asked) else { return }
+            Diagnostics.shared.record(.info, "subtitles",
+                                      "reused source provider=\(previous.provider) language=\(previous.language)")
+            self.fetchKept(match, from: source)
         }
     }
 
@@ -676,11 +728,13 @@ struct SecondarySubtitlePicker: View {
             get: { session.secondarySubtitleTrack == nil && session.externalSubtitles.secondarySelected == nil },
             set: { if $0 { session.chooseSecondarySubtitleTrack(nil) } }
         ))
+        .settingsSwitch()
         ForEach(session.secondarySubtitleTracks) { track in
             Toggle(track.title, isOn: Binding(
                 get: { session.secondarySubtitleTrack == track.id },
                 set: { session.chooseSecondarySubtitleTrack($0 ? track.id : nil) }
             ))
+            .settingsSwitch()
         }
     }
 }
@@ -694,16 +748,19 @@ struct ExternalSubtitleMenu: View {
     let addFile: () -> Void
     let addAddress: () -> Void
     let searchOnline: () -> Void
+    /// Over the set's first group, where no track picker above it has named the set already (#10514).
+    var heading: String?
 
     var body: some View {
         let timing = subtitles.timing(in: slot)
         let entries = subtitles.entries(in: slot)
         if !entries.isEmpty {
-            Section(L10n.text("Subtitle Files")) {
+            Section(heading ?? L10n.text("Subtitle Files")) {
                 ForEach(entries) { entry in
                     switch entry.state {
                     case .ready:
                         Toggle(entry.title, isOn: Binding(get: { subtitles.selected(in: slot) == entry.id }, set: { subtitles.select($0 ? entry.id : nil, in: slot) }))
+                            .settingsSwitch()
                     case .loading:
                         Text(L10n.text("%@ (loading)", entry.title))
                     case .failed(let reason):
@@ -715,18 +772,22 @@ struct ExternalSubtitleMenu: View {
                 }
             }
         }
+        let first = entries.isEmpty ? heading : nil
         if AssistantSubtitles.isAvailable {
             if let renderer = subtitles.renderer(in: slot), renderer.canTranslate {
-                AssistantSubtitleToggle(subtitles: subtitles, renderer: renderer)
+                AssistantSubtitleToggle(subtitles: subtitles, renderer: renderer, heading: first)
             } else {
                 // Shown, off, with what it needs, so it can be found before a subtitle is on (#3945).
                 Section {
                     let engine = SubtitleTranslationEngine.current ?? .assistant
                     Toggle(isOn: .constant(false)) { Label(engine.toggleTitle, systemImage: engine == .onDevice ? "translate" : "sparkles") }
+                        .settingsSwitch()
                         .disabled(true)
                     Text(L10n.text(hasEmbeddedSelection
                                    ? "Subtitles the video draws itself can't be translated. Search online or add a subtitle file."
                                    : "Turn on a subtitle to translate it."))
+                } header: {
+                    if let first { Text(first) }
                 }
             }
         }
@@ -737,6 +798,8 @@ struct ExternalSubtitleMenu: View {
             Button(L10n.text("Search Online…"), action: searchOnline)
             Button(L10n.text("Add Subtitle File…"), action: addFile)
             Button(L10n.text("Add Subtitles from Address…"), action: addAddress)
+        } header: {
+            if let first, !AssistantSubtitles.isAvailable { Text(first) }
         }
         if let document = subtitles.document(in: slot) {
             Section {
@@ -773,12 +836,14 @@ struct ExternalSubtitleMenu: View {
 struct AssistantSubtitleToggle: View {
     let subtitles: ExternalSubtitles
     let renderer: SubtitleCues
+    var heading: String?
     var body: some View {
         let engine = SubtitleTranslationEngine.current ?? .assistant
         Section {
             Toggle(isOn: Binding(get: { renderer.translates }, set: { renderer.setTranslates($0) })) {
                 Label(engine.toggleTitle, systemImage: engine == .onDevice ? "translate" : "sparkles")
             }
+            .settingsSwitch()
             .accessibilityIdentifier("player.subtitles.translate")
             if renderer.translates, let status = AssistantSubtitles.status(renderer.translationState) {
                 Text(status)
@@ -791,6 +856,8 @@ struct AssistantSubtitleToggle: View {
                     .pickerStyle(.inline)
                 }
             }
+        } header: {
+            if let heading { Text(heading) }
         }
     }
 

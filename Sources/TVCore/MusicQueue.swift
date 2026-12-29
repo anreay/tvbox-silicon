@@ -114,14 +114,17 @@ public struct MusicQueue: Codable, Equatable, Sendable {
 
     /// "Previous" restarts the song once it has played a few seconds, as players do.
     public static let restartThreshold: Double = 3
+    /// Music Settings: Previous always goes to the song before, never restarts this one (#4895).
+    public static let previousAlwaysTrackKey = "musicPreviousAlwaysTrack"
 
     /// Whether "Previous" at `seconds` into the current item starts it again rather than going back one. A song restarts
     /// after `restartThreshold`; a book's chapter goes back to the chapter before (#3848): a chapter runs many minutes, and
     /// restarting it from the top lost the listener's place instead of turning back a chapter. On the first song with the
     /// whole queue repeating there is still one to go back to, the last (#3907).
-    public func restartsOnPrevious(at seconds: Double, repeat mode: MusicRepeatMode = .off) -> Bool {
+    /// `alwaysPrevious` (`previousAlwaysTrackKey`) goes back one from anywhere in a song too.
+    public func restartsOnPrevious(at seconds: Double, repeat mode: MusicRepeatMode = .off, alwaysPrevious: Bool = false) -> Bool {
         guard previousIndex(repeat: mode) != nil else { return true }
-        if current?.source != nil { return false }
+        if alwaysPrevious || current?.source != nil { return false }
         return seconds > Self.restartThreshold
     }
 
@@ -288,7 +291,24 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public static let historyLimit = 200
 
     public private(set) var history: [MusicHistoryEntry] = []
-    public private(set) var resumePoint: MusicResumePoint?
+    /// Where a song stopped, for the Music page's Continue Playing card.
+    public private(set) var musicResumePoint: MusicResumePoint?
+    /// Where a listening queue stopped — an audiobook's chapters, a podcast, a TVBox listening source —
+    /// kept apart from the songs' point so playing music never overwrites it (#10353, #10352).
+    public private(set) var listeningResumePoint: MusicResumePoint?
+    /// Whichever stopped most recently: what a plain Resume (the widget, the intent) carries on with.
+    public var resumePoint: MusicResumePoint? {
+        switch (musicResumePoint, listeningResumePoint) {
+        case let (music?, listening?): music.savedAt >= listening.savedAt ? music : listening
+        case let (music?, nil): music
+        case let (nil, listening?): listening
+        case (nil, nil): nil
+        }
+    }
+    /// A queue of a source's episodes is listening; a queue of songs is music.
+    static func isListening(_ point: MusicResumePoint) -> Bool {
+        (point.queue.current ?? point.queue.tracks.first)?.source != nil
+    }
     private let file: URL?
     private var saveTask: Task<Void, Never>?
     /// While it is on, nothing joins Recently Played and Continue Playing keeps its place (#3021).
@@ -296,14 +316,28 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
 
     private struct Saved: Codable {
         var history: [MusicHistoryEntry]
+        /// The songs' point. Before #10353 the one point there was, whichever kind it held.
         var resumePoint: MusicResumePoint?
+        var listeningResumePoint: MusicResumePoint?
     }
 
     public init(file: URL?) {
         self.file = file
         if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
-            history = saved.history; resumePoint = saved.resumePoint
+            history = saved.history
+            // A point saved before the two were kept apart (#10353) goes to its own kind's place.
+            if let point = saved.resumePoint, Self.isListening(point) { listeningResumePoint = point } else { musicResumePoint = saved.resumePoint }
+            listeningResumePoint = saved.listeningResumePoint ?? listeningResumePoint
         }
+    }
+
+    /// The queue a Recently Played row plays (#10380): the recent songs in the order the page lists them,
+    /// starting at the one tapped, so the next row down follows instead of playback stopping after one song.
+    /// Albums and playlists in the list are entries of their own and stay out of the queue.
+    public func recentQueue(from track: MusicTrack) -> MusicQueue {
+        let tracks = history.compactMap(\.track)
+        guard let start = tracks.firstIndex(where: { $0.id == track.id }) else { return MusicQueue(tracks: [track]) }
+        return MusicQueue(tracks: tracks, start: start, source: L10n.text("Recently Played"))
     }
 
     /// A song started playing on its own: it moves to the top, once.
@@ -317,28 +351,77 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
     }
 
     private func record(_ entry: MusicHistoryEntry) {
-        guard incognito.remembers else { return }
+        guard incognito.remembers(playing: entry.track?.source?.context) else { return }
         history.removeAll { $0.id == entry.id }
         history.insert(entry, at: 0)
         if history.count > Self.historyLimit { history.removeLast(history.count - Self.historyLimit) }
         scheduleSave()
+        onHistoryChange?()
     }
 
+    /// The year's log on this device (`YearLogStore`): what leaves the history leaves it too.
+    @ObservationIgnored public var year: YearLogStore?
+    /// Called after the viewer changes Recently Played (not after `adoptHistory`), for iCloud sync (#10359).
+    @ObservationIgnored public var onHistoryChange: (@MainActor () -> Void)?
+
     public func remove(_ entry: MusicHistoryEntry) {
+        if let track = entry.track { year?.forget(track) }
         history.removeAll { $0.id == entry.id }
         scheduleSave()
+        onHistoryChange?()
     }
 
     /// Clears what the Music page lists as recent: the played entries and the Continue Playing card above them (#718).
     public func clearHistory() {
+        year?.forgetAll(.song)
         history = []
-        resumePoint = nil
+        musicResumePoint = nil
+        listeningResumePoint = nil
+        scheduleSave()
+        onHistoryChange?()
+    }
+
+    /// Dismisses the music page's Continue Playing card on its own, leaving Recently Played and where listening
+    /// stopped untouched (#10600).
+    public func removeMusicResumePoint() {
+        guard musicResumePoint != nil else { return }
+        musicResumePoint = nil
+        scheduleSave()
+    }
+
+    /// Dismisses the music page's Continue Listening card on its own, leaving Recently Played and the songs' card
+    /// untouched (#10600).
+    public func removeListeningResumePoint() {
+        guard listeningResumePoint != nil else { return }
+        listeningResumePoint = nil
+        scheduleSave()
+    }
+
+    /// Recently Played as sync carries it, by entry id (#10359): the newest `historyLimit`, as kept here.
+    public var historySyncValues: [String: MusicHistoryEntry] {
+        Dictionary(history.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Another device's Recently Played merged in, newest first and capped as a local list is. The Continue
+    /// Playing point is this device's own and stays.
+    public func adoptHistory(_ items: [CloudSyncItem<MusicHistoryEntry>]) {
+        let next = Array(items.map(\.value).sorted { ($0.playedAt, $1.id) > ($1.playedAt, $0.id) }.prefix(Self.historyLimit))
+        guard next != history else { return }
+        history = next
         scheduleSave()
     }
 
     public func saveResumePoint(_ point: MusicResumePoint?) {
-        guard incognito.remembers, point != resumePoint else { return }
-        resumePoint = point
+        // Clearing it follows what it would clear.
+        guard incognito.remembers(playing: (point ?? resumePoint)?.queue.tracks.first?.source?.context) else { return }
+        // Each kind keeps its own point (#10353): a song stopping never overwrites where a book stopped.
+        if let point, Self.isListening(point) {
+            guard point != listeningResumePoint else { return }
+            listeningResumePoint = point
+        } else {
+            guard point != musicResumePoint else { return }
+            musicResumePoint = point
+        }
         scheduleSave()
     }
 
@@ -360,7 +443,7 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
     }
 
     private func saveNow(to file: URL) {
-        guard let data = try? JSONEncoder().encode(Saved(history: history, resumePoint: resumePoint)) else { return }
+        guard let data = try? JSONEncoder().encode(Saved(history: history, resumePoint: musicResumePoint, listeningResumePoint: listeningResumePoint)) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)
     }

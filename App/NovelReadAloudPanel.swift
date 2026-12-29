@@ -8,8 +8,11 @@ struct NovelReadAloudPanel: View {
     let text: Color
     /// Starts reading from the page on screen.
     let start: () -> Void
+    /// Closes the book and reads on (#10124).
+    let keepListening: () -> Void
     @State private var reading = NovelReadAloud.shared
     @State private var kokoro = KokoroModel.shared
+    @State private var store = NovelStore.shared
     #if !os(tvOS)
     @State private var picksVoice = false
     #endif
@@ -26,7 +29,18 @@ struct NovelReadAloudPanel: View {
                 sleepMenu
             }
             transport
+            if active {
+                capsuleButton(L10n.text("Close Book and Keep Listening"), systemImage: "headphones", action: keepListening)
+                    #if !os(tvOS)
+                    .buttonStyle(.plain)
+                    #endif
+                    .accessibilityIdentifier("novel.readAloud.keep")
+                    .transition(.opacity)
+            }
             rates
+            #if !os(tvOS)
+            fineRate
+            #endif
             if let failure = reading.failure {
                 Text(failure).font(.caption).opacity(0.75).multilineTextAlignment(.center)
             } else if active, reading.kokoroFailed {
@@ -35,11 +49,23 @@ struct NovelReadAloudPanel: View {
                     .accessibilityIdentifier("novel.readAloud.standIn")
             }
             #if !os(tvOS)
-            Text(L10n.text("Press and hold a sentence to read from there."))
-                .font(.caption2).opacity(0.5).multilineTextAlignment(.center)
+            // #8915: the switch #7426 promised was only the Text panel's Press and Hold picker, deep in its
+            // scroll and named for every action, so readers looking for a Press and Hold to Read Aloud switch
+            // found none. It sits here, where the hint said the press reads, under that name; off, the press
+            // stops and this panel still starts Read Aloud.
+            HStack(spacing: 12) {
+                Text(L10n.text("Press and Hold to Read Aloud"))
+                    .font(.footnote).opacity(0.85).lineLimit(1)
+                Spacer(minLength: 0)
+                Toggle(L10n.text("Press and Hold to Read Aloud"), isOn: $store.longPressReadsAloud)
+                    .labelsHidden().settingsSwitch()
+                    .accessibilityIdentifier("novel.readAloud.longPress")
+            }
+            .padding(.trailing, 4)
             #endif
         }
         .animation(.smooth, value: kokoro.isReady)
+        .animation(.smooth, value: active)
         .task { await kokoro.loadSize() }
         // This book's own voice and speed (#6825).
         .onAppear { reading.showSettings(for: model.book.id) }
@@ -73,7 +99,7 @@ extension NovelReadAloud {
         case .paused: return L10n.text("Paused")
         default:
             if let deadline = reading.sleepDeadline {
-                return L10n.text("Stops at %@", deadline.formatted(date: .omitted, time: .shortened))
+                return L10n.text("Stops at %@", deadline.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: L10n.locale)))
             }
             return reading.sleepTimer == .endOfChapter ? L10n.text("Stops at the chapter's end") : L10n.text("Reading")
         }
@@ -144,6 +170,30 @@ extension NovelReadAloudPanel {
         .accessibilityLabel(L10n.text("Speed"))
     }
 
+    #if !os(tvOS)
+    /// The speed in use, a twentieth slower or faster at a time (#9864): the buttons above go by quarters.
+    private var fineRate: some View {
+        HStack(spacing: 14) {
+            fineStep(-1, symbol: "minus", label: L10n.text("Decrease"))
+            Text(Self.rateLabel(reading.rate)).font(.footnote.monospacedDigit().weight(.semibold))
+                .frame(minWidth: 52)
+                .accessibilityLabel(L10n.text("Speed"))
+                .accessibilityValue(Self.rateLabel(reading.rate))
+                .accessibilityIdentifier("novel.readAloud.rate")
+            fineStep(1, symbol: "plus", label: L10n.text("Increase"))
+        }
+    }
+
+    private func fineStep(_ steps: Int, symbol: String, label: String) -> some View {
+        let next = NovelReadAloudSpeed.stepped(reading.rate, by: steps)
+        return Button { reading.rate = next } label: { Image(systemName: symbol) }
+            .buttonStyle(NovelRoundButtonStyle(size: 32))
+            .buttonRepeatBehavior(.enabled)
+            .disabled(abs(next - reading.rate) < 0.001)
+            .accessibilityLabel(label)
+    }
+    #endif
+
     static func rateLabel(_ rate: Double) -> String {
         rate.formatted(.number.precision(.fractionLength(0...2))) + "×"
     }
@@ -174,6 +224,7 @@ extension NovelReadAloudPanel {
                     Section(L10n.text("English")) { ForEach(NovelVoice.kokoroEnglish) { Text($0.title).tag($0) } }
                 }
                 Text(NovelVoice.system.title).tag(NovelVoice.system)
+                Section(L10n.text("System Voices")) { ForEach(NovelVoice.systemVoices) { Text($0.title).tag($0) } }
                 // Configured on iPhone/Mac (Settings isn't available on Apple TV); the choice still works if set there.
                 if NovelAISpeechSettings.stored != nil { Text(NovelVoice.ai.title).tag(NovelVoice.ai) }
             }
@@ -334,6 +385,8 @@ struct NovelVoicePicker: View {
     @State private var reading = NovelReadAloud.shared
     @State private var kokoro = KokoroModel.shared
     @State private var showsAISettings = false
+    @State private var confirmsDelete = false
+    @State private var voiceBytes: Int64 = 0
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -350,6 +403,7 @@ struct NovelVoicePicker: View {
                     } footer: {
                         Text(L10n.text("Play a voice's sample to hear it before you choose it."))
                     }
+                    section(L10n.text("System Voices"), NovelVoice.systemVoices)
                     Section {
                         HStack(spacing: 12) {
                             Button { reading.voice = .ai } label: {
@@ -375,6 +429,28 @@ struct NovelVoicePicker: View {
                         }
                     } footer: {
                         Text(L10n.text("Read with your own API key through MiMo, Doubao, OpenAI or a compatible service."))
+                    }
+                    // About 200 to 400 MB that nothing could free (#10143).
+                    if kokoro.isReady {
+                        Section {
+                            Button(role: .destructive) { confirmsDelete = true } label: {
+                                HStack {
+                                    Label(L10n.text("Delete Downloaded Voices"), menuIcon: "trash")
+                                    Spacer(minLength: 8)
+                                    if voiceBytes > 0 {
+                                        Text(ByteCountFormatter.string(fromByteCount: voiceBytes, countStyle: .file)).foregroundStyle(.secondary).monospacedDigit()
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("novel.voices.delete")
+                            .confirmationDialog(L10n.text("Delete Downloaded Voices?"), isPresented: $confirmsDelete, titleVisibility: .visible) {
+                                Button(L10n.text("Delete"), role: .destructive) { withAnimation(ContinuousMotion.rows) { reading.deleteVoices() } }
+                                Button(L10n.text("Cancel"), role: .cancel) {}
+                            } message: {
+                                Text(L10n.text("Reading in one of them stops. You can download them again at any time."))
+                            }
+                        }
+                        .task { voiceBytes = await Task.detached(priority: .utility) { KokoroModel.size() + NovelSpeechCache.size() }.value }
                     }
                 }
                 .onAppear { scroller.scrollTo(reading.voice.id, anchor: .center) }

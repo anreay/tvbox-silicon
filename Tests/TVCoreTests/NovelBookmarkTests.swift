@@ -17,6 +17,17 @@ private func toc(_ titles: [String], volumes: Set<Int> = []) -> [NovelChapter] {
     #expect(NovelChapterMatch.index(title: "", index: 0, in: other) == 1)
     #expect(NovelChapterMatch.index(title: "没有这一章", index: 40, in: other) == 5)
     #expect(NovelChapterMatch.index(title: "x", index: 0, in: []) == nil)
+    // A title that is only its number matches the same number written another way, wherever it sits:
+    // the old place (here 1, past a volume heading) is another chapter in this list.
+    let numbered = toc(["序章", "第1章 开端", "123 相遇", "第124章 离别"])
+    #expect(NovelChapterMatch.index(title: "第123章", index: 1, in: numbered) == 2)
+    #expect(NovelChapterMatch.index(title: "123", index: 1, in: numbered) == 2)
+    #expect(NovelChapterMatch.index(title: "第一百二十三章", index: 1, in: numbered) == 2)
+    #expect(NovelChapterMatch.index(title: "第124章", index: 1, in: numbered) == 3)
+    // A numeral too large to be a chapter is no number, not a crash.
+    #expect(NovelChapterMatch.index(title: "第一万万万万万万章", index: 1, in: numbered) == 1)
+    // A number inside a name isn't a chapter number, and no match still falls back to the old place.
+    #expect(NovelChapterMatch.index(title: "第999章", index: 1, in: numbered) == 1)
 }
 
 /// Bookmarks stay in reading order, and older shelves without them still load (#1452).
@@ -178,6 +189,18 @@ private func toc(_ titles: [String], volumes: Set<Int> = []) -> [NovelChapter] {
     #expect(received.sorted() == ["u0", "u2", "u3", "u4"])
 }
 
+@MainActor @Test func novelShelfCheckOneBookRunsOnceBehindAnOpening() async {
+    let book = NovelBook(sourceKey: "s", url: "u", name: "书")
+    var asked = 0, received = 0
+    let list = toc(["一", "二"])
+    let checks = NovelShelfChecks(fetch: { _ in asked += 1; return list }) { _, _ in received += 1 }
+    checks.start(book)
+    checks.start(book)
+    #expect(await checks.result(for: book) == list)
+    checks.start(book)
+    #expect(asked == 1 && received == 1)
+}
+
 @Test func novelShelfKeepsUpdatesWhenSavingAnOlderReader() throws {
     let book = NovelBook(sourceKey: "s", url: "https://s/book", name: "书")
     let old = toc(["一", "二", "三"])
@@ -211,4 +234,31 @@ private func toc(_ titles: [String], volumes: Set<Int> = []) -> [NovelChapter] {
     short.mark(missing)
     #expect(short.matchedBookmarks(in: toc(["Start"])).last == missing)
     #expect(merged.matchedBookmarks(in: toc(["Preface", "Start", "End"])).first?.chapterIndex == 1)
+}
+
+/// A note on a bookmark (#7935) is kept, and a bookmark saved before notes still loads without one.
+@Test func novelBookmarkNoteIsKeptAndOldBookmarksLoad() throws {
+    let marked = NovelBookmark(chapterIndex: 3, chapterTitle: "c", position: 0.5, excerpt: "three", note: "伏笔")
+    let saved = try JSONDecoder().decode(NovelBookmark.self, from: JSONEncoder().encode(marked))
+    #expect(saved == marked && saved.note == "伏笔")
+
+    var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(marked)) as? [String: Any])
+    object["note"] = nil
+    let old = try JSONDecoder().decode(NovelBookmark.self, from: JSONSerialization.data(withJSONObject: object))
+    #expect(old.note == nil && old.excerpt == "three")
+}
+
+/// Pulling the shelf to refresh (#10561): every book is asked again, also one this visit already checked, and the pull
+/// ends when all of them answered.
+@MainActor @Test func novelShelfRestartAsksCheckedBooksAgain() async {
+    let books = (0..<5).map { NovelBook(sourceKey: $0 == 4 ? NovelLibrary.localSourceKey : "s", url: "u\($0)", name: "书\($0)") }
+    let shelf = books.map { NovelLibrary.ShelfBook(book: $0, chapterCount: 2) }
+    var asked: [String] = [], received = 0
+    let list = toc(["一", "二"])
+    let checks = NovelShelfChecks(fetch: { asked.append($0.url); return list }) { _, _ in received += 1 }
+    checks.start(books[0])
+    _ = await checks.result(for: books[0])
+    await checks.restart(shelf)
+    #expect(asked.sorted() == ["u0", "u0", "u1", "u2", "u3"])
+    #expect(received == 5)
 }

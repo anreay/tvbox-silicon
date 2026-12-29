@@ -13,11 +13,15 @@ struct CacheSettingsView: View {
     @State private var preparedBytes: Int64 = 0
     @State private var preparedPending = PluginCache.preparedPending
     @State private var confirmsPrepared = false
+    @State private var profileBytes: Int64 = 0
+    @State private var profilesPending = PluginCache.profilesPending
+    @State private var confirmsProfiles = false
     #if !os(tvOS)
     @State private var confirmsComics = false
     @State private var confirmsBooks = false
     @State private var books = (chapters: 0, bytes: Int64(0))
     #endif
+    @AppStorage(MusicEnhancer.key) private var enhances = false
     var body: some View {
         SettingsPage(title: L10n.text("Local Cache"), symbol: "internaldrive", glassCards: true) {
             SettingsGroup(title: L10n.text("Storage Cleanup"), footer: L10n.text("Choose what to remove. Only the items you check are cleared; everything else stays on this device.")) {
@@ -25,6 +29,13 @@ struct CacheSettingsView: View {
                     StorageCleanupView()
                 }
                 .accessibilityIdentifier("cache.storageCleanup")
+                SettingsLinkRow(symbol: "cpu", tint: .teal, title: L10n.text("AI Models")) {
+                    AIModelsView()
+                }
+                .accessibilityIdentifier("cache.aiModels")
+                #if !os(tvOS)
+                .settingsAnchor(.aiModels)
+                #endif
             }
             SettingsGroup(title: L10n.text("Cached Content"), footer: L10n.text("Artwork is kept for 30 days, danmaku for 7 days and episode lists for 6 hours, up to 256 MB. History titles are prioritized. Only the latest 20 successful work address mappings are retained.")) {
                 SettingsRow(symbol: "internaldrive", tint: Brand.cyan, title: ByteCountFormatter.string(fromByteCount: Int64(summary.bytes), countStyle: .file))
@@ -39,6 +50,7 @@ struct CacheSettingsView: View {
                     .cacheClearConfirmation(isPresented: $confirmsClear, perform: clearCache)
             }
             songCache
+            if MusicEnhancer.isAvailable { songEnhancement }
             pluginCache
             #if !os(tvOS)
             comics
@@ -50,6 +62,7 @@ struct CacheSettingsView: View {
             pluginBytes = await Task.detached { await PluginCache.bytes() }.value
             preparedBytes = await Task.detached { PluginCache.preparedBytes() }.value
             pluginKeptBytes = await Task.detached { await PluginCache.keptBytes() }.value
+            profileBytes = await Task.detached { PluginCache.profileBytes() }.value
             #if !os(tvOS)
             books = await Task.detached { NovelBooks.savedText() }.value
             #endif
@@ -58,6 +71,7 @@ struct CacheSettingsView: View {
         .cacheClearConfirmation(isPresented: $confirmsClear, perform: clearCache)
         .pluginCacheConfirmation(isPresented: $confirmsPlugins, perform: clearPlugins)
         .preparedPluginsConfirmation(isPresented: $confirmsPrepared, perform: clearPrepared)
+        .pluginProfilesConfirmation(isPresented: $confirmsProfiles, perform: clearProfiles)
         #endif
     }
 
@@ -89,6 +103,46 @@ struct CacheSettingsView: View {
         }
     }
 
+    /// Low-bitrate kept songs get an enhanced copy (#10307, `MusicEnhancer`).
+    private var songEnhancement: some View {
+        SettingsGroup(footer: L10n.text("Enhancing estimates the sound MP3 compression removed; it doesn't bring back the original. It is for kept songs of 128 kbps or less, runs in the background, and pauses when this device is hot, in Low Power Mode or short of memory. The original files aren't changed, and switching this off deletes the enhanced copies.")) {
+            #if os(tvOS)
+            TVSettingsToggle(title: L10n.text("Enhance Low-Bitrate Songs"), detail: enhancementStatus.text, isOn: enhancesSongs)
+                .accessibilityIdentifier("cache.enhanceSongs")
+            #else
+            Toggle(isOn: enhancesSongs) {
+                FormLabel(symbol: "waveform", tint: .pink, title: L10n.text("Enhance Low-Bitrate Songs"), subtitle: enhancementStatus.text, warning: enhancementStatus.problem)
+            }
+            .settingsSwitch()
+            .accessibilityIdentifier("cache.enhanceSongs")
+            .settingsAnchor(.enhanceSongs)
+            #endif
+        }
+    }
+
+    private var enhancesSongs: Binding<Bool> {
+        Binding(get: { enhances }, set: { on in
+            enhances = on
+            MusicEnhancer.shared.settingChanged()
+            songs = SongCacheSummary()
+        })
+    }
+
+    /// What it is doing now, or why it can't.
+    private var enhancementStatus: (text: String?, problem: Bool) {
+        guard enhances else { return (nil, false) }
+        let enhancer = MusicEnhancer.shared
+        if enhancer.isTooSlow { return (L10n.text("This device is too slow for it."), true) }
+        switch AIUpscaleModels.shared.state(MusicEnhanceModel.modelID) {
+        case .downloading(let done): return (L10n.text("Downloading the model… %@", done.formatted(.percent.precision(.fractionLength(0)))), false)
+        case .failed(let message): return (message, true)
+        case .missing, .ready: break
+        }
+        _ = enhancer.changes
+        let songs = MusicSongCache.shared.enhancement
+        return (L10n.text("%1$lld of %2$lld low-bitrate songs enhanced", songs.done, songs.of), false)
+    }
+
     private func setSongLimit(_ megabytes: Int) {
         MusicSongCache.shared.megabytes = megabytes
         songs = SongCacheSummary()
@@ -116,6 +170,11 @@ struct CacheSettingsView: View {
             pluginKeptBytes = await Task.detached { await PluginCache.keptBytes() }.value
             clearingPlugins = false
         }
+    }
+
+    private func clearProfiles() {
+        PluginCache.clearProfiles()
+        withAnimation(ContinuousMotion.settle) { profilesPending = PluginCache.profilesPending }
     }
 
     /// Downloaded plugin packages, and on the Mac the folders stopped plugin sessions left (#4721, #4890): counted as
@@ -146,6 +205,20 @@ struct CacheSettingsView: View {
                 SettingsRow(symbol: "lock", tint: .purple,
                             title: L10n.text("Plugin sign-ins & data — kept: %@",
                                              ByteCountFormatter.string(fromByteCount: pluginKeptBytes, countStyle: .file)))
+            }
+            if profilesPending {
+                SettingsRow(symbol: "clock.fill", tint: .gray, title: L10n.text("Sign-ins clear when the app next opens"))
+                SettingsActionRow(symbol: "arrow.uturn.backward", title: L10n.text("Keep Sign-Ins")) {
+                    PluginCache.keepProfiles()
+                    withAnimation(ContinuousMotion.settle) { profilesPending = PluginCache.profilesPending }
+                }
+                .accessibilityIdentifier("cache.keepProfiles")
+            } else if profileBytes > 0 {
+                SettingsActionRow(symbol: "trash", title: L10n.text("Clear plugin sign-ins & data"), destructive: true) { confirmsProfiles = true }
+                    .disabled(clearingPlugins).accessibilityIdentifier("cache.clearProfiles")
+                    #if !os(tvOS)
+                    .pluginProfilesConfirmation(isPresented: $confirmsProfiles, perform: clearProfiles)
+                    #endif
             }
         }
     }
@@ -194,6 +267,7 @@ struct CacheSettingsView: View {
             await Task.detached {
                 MediaCache.shared.clear(); URLCache.shared.removeAllCachedResponses(); PlaybackRescue.removeLeftoverCopies()
                 BufferAhead.removeLeftovers()
+                MangaColoredPages.device.clear()
                 MangaImages.clearCache()
                 // Not generated subtitle tracks (SpeechSubtitleCache): they take a long time to make again.
                 NovelSpeechCache.removeAll()
@@ -243,6 +317,17 @@ private extension View {
             Text(L10n.text("Each source prepares its plugin again when you next open it, which can take a few minutes. Plugins in use are cleared when the app next opens. Sign-ins are kept."))
         }
     }
+
+    /// Asks before clearing the plugin profiles, saying plainly that sign-ins are lost; placed like the others.
+    func pluginProfilesConfirmation(isPresented: Binding<Bool>, perform: @escaping () -> Void) -> some View {
+        confirmationDialog(L10n.text("Clear plugin sign-ins & data?"), isPresented: isPresented, titleVisibility: .visible) {
+            Button(L10n.text("Clear plugin sign-ins & data"), role: .destructive, action: perform)
+                .accessibilityIdentifier("cache.confirmClearProfiles")
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.text("Every plugin sign-in and its settings are deleted when the app next opens, and you will have to sign in again. Music sources are kept. This cannot be undone."))
+        }
+    }
 }
 
 // MARK: Storage Cleanup
@@ -250,7 +335,7 @@ private extension View {
 /// One thing Storage Cleanup can free. Every case owns its own measure and its own clear action, so running a
 /// clean never has to touch a category the viewer left unchecked.
 private enum StorageCleanupItem: String, CaseIterable, Identifiable, Sendable {
-    case artwork, danmaku, catalogs, lookups, songs, comicPages, urlCache, plugins, bufferAhead, rescueCopies, comics, books
+    case artwork, danmaku, catalogs, lookups, songs, comicPages, urlCache, plugins, bufferAhead, rescueCopies, comics, books, voices, models
 
     var id: String { rawValue }
 
@@ -258,9 +343,9 @@ private enum StorageCleanupItem: String, CaseIterable, Identifiable, Sendable {
     /// Apple TV, as the Local Cache page's own comic and book sections are.
     static var available: [StorageCleanupItem] {
         #if os(tvOS)
-        allCases.filter { $0 != .comics && $0 != .books }
+        allCases.filter { $0 != .comics && $0 != .books && $0 != .voices }
         #else
-        allCases
+        allCases.filter { $0 != .voices || Kokoro.isAvailable }
         #endif
     }
 
@@ -268,7 +353,7 @@ private enum StorageCleanupItem: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .artwork, .danmaku, .catalogs, .lookups, .songs, .comicPages, .urlCache, .plugins: .cache
         case .bufferAhead, .rescueCopies: .temporary
-        case .comics, .books: .offline
+        case .comics, .books, .voices, .models: .offline
         }
     }
 
@@ -286,6 +371,8 @@ private enum StorageCleanupItem: String, CaseIterable, Identifiable, Sendable {
         case .rescueCopies: L10n.text("Playback Rescue Copies")
         case .comics: L10n.text("Cached Comics")
         case .books: L10n.text("Cached Books")
+        case .voices: L10n.text("Read-Aloud Voices")
+        case .models: L10n.text("Picture Models")
         }
     }
 
@@ -304,6 +391,8 @@ private enum StorageCleanupItem: String, CaseIterable, Identifiable, Sendable {
         case .rescueCopies: L10n.text("Temporary copies from stalled playbacks that nothing is reading. Copies in use are kept.")
         case .comics: L10n.text("Chapters saved to read offline. They need to be cached again after removal.")
         case .books: L10n.text("Chapter text saved as you read. It is fetched again when the chapter is opened.")
+        case .voices: L10n.text("The natural voices that read novels aloud, and the sound they made. They need to be downloaded again after removal.")
+        case .models: L10n.text("The models behind Anime4K, Waifu2x and AI Coloring. They download again when used.")
         }
     }
 
@@ -369,6 +458,8 @@ struct StorageCleanupView: View {
     private var selectedBytes: Int64 { selection.reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) } }
     /// What the unchecked rows still hold, so the result can say what was kept.
     private var keptBytes: Int64 { sizes.filter { !selection.contains($0.key) }.values.reduce(Int64(0), +) }
+    /// Space held by downloaded videos, managed individually in Offline Cache (#9113).
+    private var downloadsBytes: Int64 { DownloadLibrary.shared.usage.downloads }
 
     private var showingResult: Binding<Bool> {
         Binding(get: { result != nil }, set: { if !$0 { result = nil } })
@@ -403,6 +494,19 @@ struct StorageCleanupView: View {
                     }
                 }
             }
+            #if !os(tvOS)
+            Section {
+                SettingsLinkRow(symbol: "arrow.down.circle", tint: .blue, title: L10n.text("Offline Cache"),
+                                subtitle: Self.format(downloadsBytes)) {
+                    DownloadsView()
+                }
+                .accessibilityIdentifier("cleanup.downloads")
+            } header: {
+                Text(L10n.text("Downloaded Videos"))
+            } footer: {
+                Text(L10n.text("Downloaded videos are kept out of bulk cleanup so you do not remove them by mistake. Open Offline Cache to manage them."))
+            }
+            #endif
             Section {
                 SettingsActionRow(symbol: selection.count == StorageCleanupItem.available.count ? "circle" : "checkmark.circle",
                                   title: L10n.text(selection.count == StorageCleanupItem.available.count ? "Deselect All" : "Select All")) {
@@ -440,6 +544,7 @@ struct StorageCleanupView: View {
 
     @MainActor private func reload() async {
         sizes = await Self.measure()
+        await DownloadLibrary.shared.measure()
     }
 
     /// Runs only the checked items' own clear actions, then measures again: the freed number is the difference,
@@ -472,9 +577,11 @@ struct StorageCleanupView: View {
         }
         result[.songs, default: 0] += MusicSongCache.shared.size
         result[.plugins, default: 0] += await PluginCache.bytes()
+        result[.models, default: 0] += await Task.detached(priority: .utility) { AIUpscaleModels.size() }.value
         #if !os(tvOS)
         result[.comics, default: 0] += ComicDownloadLibrary.shared.size
         result[.books, default: 0] += NovelBooks.savedText().bytes
+        result[.voices, default: 0] += await Task.detached(priority: .utility) { KokoroModel.size() + NovelSpeechCache.size() }.value
         #endif
         return result
     }
@@ -534,6 +641,14 @@ struct StorageCleanupView: View {
             #if !os(tvOS)
             await Task.detached { NovelBooks.clearSavedText() }.value
             #endif
+        case .voices:
+            #if !os(tvOS)
+            NovelReadAloud.shared.deleteVoices()
+            #endif
+        case .models:
+            await MangaColorModel.shared.close()
+            await MangaTextModel.shared.close()
+            AIUpscaleModels.shared.removeAll()
         }
     }
 

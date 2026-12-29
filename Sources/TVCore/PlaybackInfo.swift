@@ -1,5 +1,38 @@
 import Foundation
 
+/// The Apple TV player's clock (#7942): with the transport bar as it always has, or kept on the picture while
+/// the controls are hidden when Always Show Clock is on. Off unless chosen, so the picture stays bare by default.
+public enum TVPlayerClock {
+    public static let alwaysKey = "player.tvClockAlways"
+    public static func shows(always: Bool, controls: Bool) -> Bool { always || controls }
+
+    /// Which top corner the clock sits in (#7942): the right, as it always has, or the left. The bottom corners
+    /// hold the title logo and the video tags over the transport bar, so the clock stays at the top.
+    public enum Corner: String, CaseIterable, Sendable {
+        case topRight
+        case topLeft
+        public static let key = "player.tvClockCorner"
+        public init(stored: String?) { self = stored.flatMap(Self.init(rawValue:)) ?? .topRight }
+        public var next: Corner { self == .topRight ? .topLeft : .topRight }
+        public func title(language: String? = nil) -> String {
+            switch self {
+            case .topRight: L10n.text("Top Right", language: language)
+            case .topLeft: L10n.text("Top Left", language: language)
+            }
+        }
+    }
+}
+
+/// The clock shown by itself on the hour (#7925): the corner readout (or the TV's clock) comes up for the first minute of each
+/// hour and then goes again, for viewers who don't want it kept on the picture. A whole minute, so the clock still redraws only
+/// as the minute turns. Off unless chosen; Always Show still keeps it there the whole time.
+public enum PlayerHourlyClock {
+    public static let key = "player.timeOnHour"
+    public static func shows(enabled: Bool, at date: Date, calendar: Calendar = .current) -> Bool {
+        enabled && calendar.component(.minute, from: date) == 0
+    }
+}
+
 /// What the player's info panel shows (Settings → Show Video Info, off by default): the picture, the sound and the
 /// stream's rate, one line each, from what AVFoundation reports about the playing item; and the short tags over the
 /// seek bar (`badges`), which show with the controls. Only the wording lives here; the app reads the values.
@@ -21,6 +54,9 @@ public struct PlaybackInfo: Equatable, Sendable {
     public var bitrate: Double?
     /// What arrives over the network, in bytes per second.
     public var download: Double?
+    /// The video plays from a file on this device (a download, a local file): its bytes are read from disk,
+    /// not downloaded, so the network line says Local instead of a download speed (#10704).
+    public var local = false
     /// The Dolby Vision profile the playing picture carries (its dvcC/dvvC box: 5, 8, …), else nil.
     public var dolbyVisionProfile: Int?
     /// The source's Dolby Vision profile when the repackager served its picture without it or as another profile:
@@ -64,7 +100,16 @@ public struct PlaybackInfo: Equatable, Sendable {
         }
         if let codec { parts.append(codec) }
         if width > 0, height > 0 { parts.append("\(width)×\(height)") }
-        if let frameRate, frameRate.isFinite, frameRate > 0 { parts.append(Self.number(frameRate, digits: 2) + " fps") }
+        if let frameRate, frameRate.isFinite, frameRate > 0 {
+            // Smooth Motion's rate beside the file's own, as the tag over the seek bar writes it (#8563):
+            // the panel alone read as if nothing had changed.
+            if let smoothedFrameRate, smoothedFrameRate.isFinite,
+               Self.roundedRate(smoothedFrameRate) > Self.roundedRate(frameRate) {
+                parts.append(Self.number(frameRate, digits: 2) + "→" + Self.number(smoothedFrameRate, digits: 2) + " fps")
+            } else {
+                parts.append(Self.number(frameRate, digits: 2) + " fps")
+            }
+        }
         // Dolby Vision names itself; its base layer's transfer function would only repeat it.
         if codec?.hasPrefix("Dolby Vision") != true, let range = transferFunction.flatMap(Self.dynamicRange) { parts.append(range) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -83,7 +128,9 @@ public struct PlaybackInfo: Equatable, Sendable {
     public func network(language: String? = nil) -> String? {
         var parts: [String] = []
         if let bitrate, bitrate.isFinite, bitrate > 0 { parts.append(L10n.text("Bitrate %@", Self.bits(bitrate), language: language)) }
-        if let download, download.isFinite, download >= 0, bitrate != nil || download > 0 {
+        if local {
+            parts.append(L10n.text("Local", language: language))
+        } else if let download, download.isFinite, download >= 0, bitrate != nil || download > 0 {
             parts.append(L10n.text("Download %@", Self.bytes(download), language: language))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -326,10 +373,11 @@ public enum NetworkSpeedReadout {
     }
 
     /// "Bitrate 4.2 Mb/s · Download 1.3 MB/s", from what the player measures: nil until there is something to show.
-    public static func text(bitrate: Double?, download: Double?, language: String? = nil) -> String? {
+    public static func text(bitrate: Double?, download: Double?, local: Bool = false, language: String? = nil) -> String? {
         var info = PlaybackInfo()
         info.bitrate = bitrate
         info.download = download
+        info.local = local
         return info.network(language: language)
     }
 }

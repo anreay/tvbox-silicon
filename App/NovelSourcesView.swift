@@ -1,6 +1,12 @@
 import SwiftUI
 import TVCore
 #if !os(tvOS)
+import UniformTypeIdentifiers
+#endif
+#if os(macOS)
+import AppKit
+#endif
+#if !os(tvOS)
 import CryptoKit
 import WebKit
 #endif
@@ -13,6 +19,11 @@ struct NovelSourcesView: View {
     @State private var refreshNotice: String?
     @State private var adding: Set<URL> = []
     @State private var offerErrors: [URL: String] = [:]
+    #if !os(tvOS)
+    @State private var importingFile = false
+    @State private var importing = false
+    @State private var importMessage: String?
+    #endif
     @State private var filter = ""
     private let failures = RefreshFailures.shared
 
@@ -32,7 +43,11 @@ struct NovelSourcesView: View {
     var body: some View {
         #if os(tvOS)
         SettingsPage(title: L10n.text("Book Sources"), symbol: "text.book.closed", subtitle: about) {
-            SettingsGroup(title: L10n.text("Source Lists"), footer: store.lists.isEmpty ? L10n.text("No book source lists yet.") : nil) {
+            SettingsGroup(title: L10n.text("Source Lists")) {
+                if store.lists.isEmpty {
+                    // The page's only focusable row: with none, Back left the app (#10493).
+                    Button {} label: { TVSettingsRowLabel(title: L10n.text("No book source lists yet.")) }.buttonStyle(TVReadingRowStyle())
+                }
                 ForEach(store.lists) { list in
                     let failure = listFailure(list)
                     TVSettingsLink(title: NovelSources.title(of: list), value: failure?.reason ?? count(list), warning: failure != nil) {
@@ -77,7 +92,7 @@ struct NovelSourcesView: View {
                         HStack {
                             let failure = listFailure(list)
                             FormLabel(symbol: "text.book.closed.fill", tint: .green, title: NovelSources.title(of: list),
-                                      subtitle: failure?.reason ?? L10n.text("Updated %@", list.updated.formatted(date: .abbreviated, time: .shortened)),
+                                      subtitle: failure?.reason ?? L10n.text("Updated %@", list.updated.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale))),
                                       warning: failure != nil)
                                 .lineLimit(1)
                             Spacer()
@@ -108,6 +123,20 @@ struct NovelSourcesView: View {
                 if let refreshNotice { Text(refreshNotice) }
                 Text(about)
             }
+            Section {
+                // A book source list already on the device imports from the file itself, as comic
+                // sources do on their page (#10717): this page only took lists by subscription or
+                // from the offers below, so a list sent as a file had no way in here.
+                Button { importingFile = true } label: {
+                    FormLabel(symbol: "doc.badge.plus", tint: .orange, title: L10n.text("Add from File…"))
+                        .foregroundStyle(.primary)
+                }
+                .disabled(importing)
+                .accessibilityIdentifier("novelSources.addFromFile")
+                if let importMessage { Text(importMessage).font(.footnote).foregroundStyle(.secondary) }
+            } footer: {
+                Text(L10n.text("A Legado book source list file (.json). Adding a file with the same name again replaces its list."))
+            }
             if !store.sources.isEmpty, filter.isEmpty {
                 Section {
                     RouteLink { NovelSourceCheckView() } label: {
@@ -132,6 +161,19 @@ struct NovelSourcesView: View {
         .pageSearchable(text: $filter, prompt: L10n.text("Filter book sources"))
         .screenTitle(L10n.text("Book Sources"))
         .onAppear { store.reloadSources() }
+        // The copying picker, as every other import uses: in a sideloaded app run inside another one
+        // (LiveContainer) the plain picker greys local files out, or Open does nothing (#3608, #3683).
+        // `.data` too, so a list the picker doesn't type isn't greyed out.
+        .copyingFileImporter(isPresented: $importingFile,
+                             allowedContentTypes: [.json, .plainText, .data],
+                             allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let files) where !files.isEmpty: importFiles(files)
+            case .success: importMessage = L10n.text("Import failed: %@", L10n.text("No file was handed over."))
+            case .failure(let error as CocoaError) where error.code == .userCancelled: break
+            case .failure(let error): importMessage = L10n.text("Import failed: %@", error.localizedDescription)
+            }
+        }
         #endif
     }
 
@@ -169,6 +211,35 @@ struct NovelSourcesView: View {
             do { try await store.add(offer) } catch { offerErrors[offer.address] = error.novelMessage }
         }
     }
+
+    #if !os(tvOS)
+    /// Installs each picked file in turn, as the comic sources page installs its files: a file that
+    /// isn't a book source list is reported and the rest still go in. The file is read and checked
+    /// before its copy replaces an earlier one of the same name, so a bad pick leaves the list that
+    /// was there untouched; the copy then gets the imported-file address a subscription's file gets,
+    /// which refresh reads again and a backup carries.
+    private func importFiles(_ files: [URL]) {
+        importing = true
+        Task {
+            defer { importing = false }
+            var installed = 0
+            var failures: [String] = []
+            for file in files {
+                do {
+                    let data = try ImportedFiles.read(file)
+                    guard let sources = NovelSource.list(from: data), !sources.isEmpty else {
+                        throw TVError.unsupported(L10n.text("This address is not a Legado book source list."))
+                    }
+                    let address = try ImportedFiles.add(file)
+                    try store.addList(address, data: data)
+                    installed += 1
+                } catch { failures.append("\(file.lastPathComponent): \(error.novelMessage)") }
+            }
+            importMessage = failures.isEmpty ? (installed > 0 ? L10n.text("Installed.") : nil)
+                : failures.joined(separator: "\n")
+        }
+    }
+    #endif
 
     /// "12 of 340 on".
     private func count(_ list: NovelSourceList) -> String {
@@ -357,6 +428,11 @@ struct NovelSignInView: View {
     @State private var working = false
     /// What the source said (its toasts), or what went wrong.
     @State private var message: String?
+    /// A verification-code picture the source's script is waiting on (#5384), and what was typed for it.
+    @State private var captcha: String?
+    @State private var captchaCode = ""
+    /// Whether the waiting script was a sign-in rather than a button of the form.
+    @State private var captchaSubmitted = false
     #if !os(tvOS)
     @State private var website: NovelSignInPage?
     @Environment(\.openURL) private var openURL
@@ -372,6 +448,13 @@ struct NovelSignInView: View {
                 TVSettingsToggle(title: L10n.text("Use This Source"), isOn: Binding(get: { store.enabledKeys.contains(source.key) },
                                                                                     set: { store.setEnabled($0, [source.key]) }))
             }
+            if let captcha {
+                SettingsGroup(title: L10n.text("Verification Code"), footer: captchaNote) {
+                    captchaPicture(captcha)
+                    TVSettingsField(title: L10n.text("Verification Code"), text: $captchaCode, secret: false)
+                    TVSettingsAction(title: L10n.text("Continue"), busy: working) { sendCaptcha() }.disabled(captchaEmpty || working)
+                }
+            }
             if let form { tvForm(form) }
             else if let loadError { SettingsGroup(footer: loadError) { TVSettingsAction(title: L10n.text("Retry")) { Task { await load() } } } }
             else { ProgressView() }
@@ -379,6 +462,19 @@ struct NovelSignInView: View {
         .task { await load() }
         #else
         List {
+            if let captcha {
+                Section {
+                    captchaPicture(captcha)
+                    TextField(L10n.text("Verification Code"), text: $captchaCode)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .onSubmit { if !captchaEmpty, !working { sendCaptcha() } }
+                    SettingsActionRow(symbol: "checkmark", title: L10n.text("Continue"), busy: working) { sendCaptcha() }
+                        .disabled(captchaEmpty || working)
+                } header: { Text(L10n.text("Verification Code")) } footer: { Text(captchaNote) }
+            }
             if let form { formSections(form) }
             else if let loadError {
                 Section {
@@ -391,6 +487,7 @@ struct NovelSignInView: View {
         .sheet(item: $website) { page in
             NovelWebSignIn(source: source, page: page.url) { outcome in
                 if let changed = outcome.values { values.merge(changed) { $1 } }
+                if let picture = outcome.captcha { ask(picture, submitted: true); sourceChanged(); return }
                 message = outcome.said.isEmpty ? L10n.text("Signed in.") : outcome.said.joined(separator: "\n")
                 // The source's script went on to another page.
                 if let address = outcome.browser, let next = URL(string: address) { website = NovelSignInPage(url: next) }
@@ -533,6 +630,39 @@ struct NovelSignInView: View {
         if let shown = try? await NovelRuntime.shared.signInForm(source) { form = shown }
     }
 
+    // The picture the source's script asks about, on the page itself: Apple TV can't show a sheet over a pushed page.
+    private var captchaNote: String { L10n.text("Type the code in the picture to finish signing in to this source.") }
+    private var captchaEmpty: Bool { captchaCode.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    @ViewBuilder private func captchaPicture(_ picture: String) -> some View {
+        if let image = Self.captchaImage(picture) {
+            image.resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 120)
+                .accessibilityLabel(L10n.text("Verification Code"))
+        } else {
+            Text(L10n.text("Unable to Load")).foregroundStyle(.secondary)
+        }
+    }
+
+    private func ask(_ picture: String, submitted: Bool) {
+        captchaCode = ""; captchaSubmitted = submitted; captcha = picture
+    }
+
+    /// The code goes back to the script, which carries on from where it asked.
+    private func sendCaptcha() {
+        let code = captchaCode.trimmingCharacters(in: .whitespaces)
+        run(submitted: captchaSubmitted) { try await NovelRuntime.shared.verificationCode(source, code: code) }
+    }
+
+    private static func captchaImage(_ dataAddress: String) -> Image? {
+        guard let comma = dataAddress.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(dataAddress[dataAddress.index(after: comma)...])) else { return nil }
+        #if os(macOS)
+        return NSImage(data: data).map { Image(nsImage: $0) }
+        #else
+        return UIImage(data: data).map { Image(uiImage: $0) }
+        #endif
+    }
+
     private func signIn() {
         let typed = values
         run(submitted: true) { try await NovelRuntime.shared.signIn(source, values: typed) }
@@ -544,7 +674,7 @@ struct NovelSignInView: View {
     }
 
     private func signOut() {
-        working = true; message = nil
+        working = true; message = nil; captcha = nil
         Task {
             defer { working = false }
             do {
@@ -559,13 +689,18 @@ struct NovelSignInView: View {
     }
 
     private func run(submitted: Bool = false, _ work: @escaping () async throws -> NovelSignInOutcome) {
-        working = true; message = nil
+        working = true; message = nil; captcha = nil
         Task {
             defer { working = false }
             do {
                 let outcome = try await work()
                 if let changed = outcome.values { values.merge(changed) { $1 } }
                 if submitted { sourceChanged(); await refresh() }
+                if let picture = outcome.captcha {
+                    ask(picture, submitted: submitted)
+                    if !outcome.said.isEmpty { message = outcome.said.joined(separator: "\n") }
+                    return
+                }
                 if let address = outcome.browser, let url = URL(string: address) {
                     #if os(tvOS)
                     message = L10n.text("This source signs in on its website, which Apple TV can't open.")
@@ -666,9 +801,8 @@ private struct NovelWebSignIn: View {
     }
 
     private func appliesToLoginHost(_ cookie: HTTPCookie) -> Bool {
-        guard let host = page.host()?.lowercased() else { return false }
-        let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return host == domain || host.hasSuffix("." + domain)
+        guard let host = page.host() else { return false }
+        return NovelSignInCookies.applies(cookieDomain: cookie.domain, pageHost: host)
     }
 
     private func keep() async {

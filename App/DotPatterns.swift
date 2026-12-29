@@ -90,11 +90,23 @@ enum DotPattern: String, CaseIterable, Identifiable, Sendable {
 enum DotReveal: String, CaseIterable, Identifiable, Sendable {
     case lens, halftone, unzip, denoise, spiralWipe, dissolve, interference, stream, cellBloom
 
-    /// Empty: the pattern's own (`DotPattern.reveal`).
-    static let key = "player.loadingReveal"
+    /// Empty: the pattern's own (`DotPattern.reveal`). Off: none, the video shows at once (`LoadingReveal`, #8659).
+    static let key = LoadingReveal.key
     static func current(for pattern: DotPattern, choice: String) -> DotReveal { DotReveal(rawValue: choice) ?? pattern.reveal }
     static func current(for pattern: DotPattern) -> DotReveal {
         DotReveal(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? pattern.reveal
+    }
+    /// The saved choice, Off included.
+    static func choice(_ stored: String?) -> LoadingReveal { LoadingReveal(stored: stored, known: allCases.map(\.rawValue)) }
+    /// Off is chosen: the dots stay while the video gets ready, and the first frame takes their place at once.
+    static var isOff: Bool { choice(UserDefaults.standard.string(forKey: key)).isOff }
+    /// A saved choice's name in Settings.
+    static func title(_ stored: String) -> String {
+        switch choice(stored) {
+        case .matchingPattern: L10n.text("Matching Pattern")
+        case .off: L10n.text("Off")
+        case .named(let name): DotReveal(rawValue: name)?.title ?? L10n.text("Matching Pattern")
+        }
     }
 
     var id: String { rawValue }
@@ -483,6 +495,9 @@ struct PlaybackWaitLayer<Start: View, Stall: View>: View {
     @State private var leftAt: Date?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// Classic, or the reveal turned off: the first frame takes the wait's place at once, as before the dots.
+    private var leavesAtOnce: Bool { LoadingStyle.isClassic || DotReveal.isOff }
+
     var body: some View {
         let starting = waiting?.starting == true
         ZStack {
@@ -490,10 +505,10 @@ struct PlaybackWaitLayer<Start: View, Stall: View>: View {
             if let shown = starting ? waiting : leftAt == nil ? nil : kept {
                 let pattern = DotPattern.current, duration = reduceMotion ? 0.25 : DotLeave.seconds(pattern)
                 TimelineView(.animation(paused: leftAt == nil)) { context in
-                    let progress = leftAt.map { min(1, context.date.timeIntervalSince($0) / duration) } ?? 0
-                    // Classic goes at once and never through the shader, which cannot draw its spinner.
-                    if reduceMotion || LoadingStyle.isClassic {
-                        start(shown).opacity(1 - progress)
+                    let progress = leftAt.map { leavesAtOnce ? 1 : min(1, context.date.timeIntervalSince($0) / duration) } ?? 0
+                    // Classic never goes through the shader, which cannot draw its spinner.
+                    if reduceMotion || leavesAtOnce {
+                        start(shown).opacity(1 - progress).transaction { if leavesAtOnce { $0.animation = nil } }
                     } else {
                         start(shown).modifier(DotLeave(progress: progress, reveal: .current(for: pattern), duration: duration,
                                                     tuning: .current(pattern)))
@@ -508,16 +523,15 @@ struct PlaybackWaitLayer<Start: View, Stall: View>: View {
             if now {
                 kept = waiting
                 leftAt = nil
-            } else if LoadingStyle.isClassic {
-                // Classic: the first frame takes the wait's place at once, as before the dots.
-                kept = nil
             } else if kept != nil {
+                // Also when it goes at once: hidden by `progress`, then taken away by the task. Taken away here, in the
+                // update that ended the wait, it stayed on the screen over the playing video (#10621).
                 leftAt = .now
             }
         }
         .task(id: leftAt) {
             guard leftAt != nil else { return }
-            try? await Task.sleep(for: .seconds(reduceMotion ? 0.25 : DotLeave.seconds(.current)))
+            try? await Task.sleep(for: .seconds(leavesAtOnce ? 0.05 : reduceMotion ? 0.25 : DotLeave.seconds(.current)))
             guard !Task.isCancelled else { return }
             kept = nil
             leftAt = nil
@@ -526,7 +540,7 @@ struct PlaybackWaitLayer<Start: View, Stall: View>: View {
 }
 
 /// Settings › Playback › Loading Animation: the nine patterns as live previews, each under its own reveal's name, and
-/// the reveal, which follows the pattern unless one is chosen.
+/// the reveal, which follows the pattern unless one is chosen or it is turned off.
 struct LoadingAnimationSettingsView: View {
     @StoredSetting(DotPattern.key) private var pattern = DotPattern.standard.rawValue
     @StoredSetting(DotReveal.key) private var reveal = ""
@@ -584,25 +598,26 @@ struct LoadingAnimationSettingsView: View {
                     }
                     .padding(.vertical, 8)
                 }
-                SettingsGroup(title: L10n.text("Reveal"), footer: L10n.text("How the video comes in. Matching Pattern uses the one named under each pattern.")) {
+                SettingsGroup(title: L10n.text("Reveal"), footer: L10n.text("How the video comes in. Matching Pattern uses the one named under each pattern. Off shows the video at once, with no reveal.")) {
                     #if os(tvOS)
                     TVSettingsAction(title: L10n.text("Reveal"), value: revealTitle) {
-                        let all = [""] + DotReveal.allCases.map(\.rawValue)
-                        reveal = all[((all.firstIndex(of: reveal) ?? 0) + 1) % all.count]
+                        reveal = LoadingReveal.next(after: reveal, known: DotReveal.allCases.map(\.rawValue))
                     }
                     #else
                     Picker(selection: $reveal) {
                         Text(L10n.text("Matching Pattern")).tag("")
                         ForEach(DotReveal.allCases) { Text($0.title).tag($0.rawValue) }
+                        Text(L10n.text("Off")).tag(LoadingReveal.offValue)
                     } label: {
                         FormLabel(symbol: "sparkles", tint: .indigo, title: L10n.text("Reveal"))
                     }
                     .accessibilityIdentifier("settings.loadingReveal")
                     #endif
                 }
-                SettingsGroup(title: chosen.title + " · " + DotReveal.current(for: chosen, choice: reveal).title,
+                SettingsGroup(title: chosen.title + " · " + revealInUse,
                               footer: L10n.text("Each pattern keeps its own values.")) {
-                    ForEach(DotTuning.Knob.allCases) { knob in
+                    // With the reveal off there is nothing to time.
+                    ForEach(DotTuning.Knob.allCases.filter { !revealOff || $0 != .revealTime }) { knob in
                         #if os(tvOS)
                         TVSettingsLink(title: knob.title, value: knob.format(value(knob).wrappedValue)) {
                             TVSubtitleValuePage(title: knob.title, value: value(knob), range: knob.range, step: knob.step,
@@ -636,9 +651,10 @@ struct LoadingAnimationSettingsView: View {
         })
     }
 
-    private var revealTitle: String {
-        DotReveal(rawValue: reveal)?.title ?? L10n.text("Matching Pattern")
-    }
+    private var revealTitle: String { DotReveal.title(reveal) }
+    private var revealOff: Bool { DotReveal.choice(reveal).isOff }
+    /// The reveal the chosen pattern gets: its own, the one picked, or Off.
+    private var revealInUse: String { revealOff ? L10n.text("Off") : DotReveal.current(for: chosen, choice: reveal).title }
 
     private func tile(_ item: DotPattern) -> some View {
         let selected = item == chosen

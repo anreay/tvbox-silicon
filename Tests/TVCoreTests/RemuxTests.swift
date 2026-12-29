@@ -26,6 +26,16 @@ import VideoToolbox
         #expect(CloudFile.playsOriginal("a.mkv") && CloudFile.playsOriginal("a.mp4") && !CloudFile.playsOriginal("a.ape"))
     }
 
+    /// Memory short, a 4K film's pictures go before its sound, and one played doesn't come back for a subtitle (#10328).
+    @Test func picturesGoFirstAndAreMadeOnce() {
+        let order = [(true, false, 3), (true, false, 40), (true, true, 40), (false, false, 5), (false, true, 5)]
+            .map { RemuxSession.evictionOrder(served: $0.0, sound: $0.1, distance: $0.2) }
+        #expect(order.indices.sorted { order[$0] < order[$1] } == [1, 0, 2, 3, 4])
+        #expect(RemuxSession.makesWhole(7, pictured: [], asked: false))
+        #expect(!RemuxSession.makesWhole(7, pictured: [7], asked: false))
+        #expect(RemuxSession.makesWhole(7, pictured: [7], asked: true))
+    }
+
     @Test func segmentsHandOutTheirBytesInBoundedReads() async throws {
         let segment = RemuxSegment()
         let pieces = (0..<100).map { piece in Data((0..<40_000).map { UInt8(truncatingIfNeeded: $0 * 7 + piece) }) }
@@ -253,6 +263,19 @@ import VideoToolbox
         #expect(parsed.map(\.name) == ["末世行者.chs.srt", "a.ass"] && parsed[0].language == "chs" && parsed[0].format == "application/x-subrip")
     }
 
+    /// A streaming service's file with every language: its Chinese subtitles came after the sixteenth and were left out (#9595).
+    @Test func everyLanguageOfAStreamingFileIsOffered() throws {
+        var streams = [Stream(index: 0, kind: .video, codec: "hevc", width: 3840, height: 2160), Stream(index: 1, kind: .audio, codec: "eac3", channels: 6)]
+        let languages = ["eng", "spa", "fre", "ger", "ita", "por", "pol", "tur", "ara", "heb", "hin", "tam", "tel", "ind", "may", "fil", "tha", "kor", "chi", "chi", "jpn"]
+        for (offset, language) in languages.enumerated() {
+            streams.append(Stream(index: offset + 2, kind: .subtitle, codec: "subrip", language: language, isText: true))
+        }
+        let plan = try #require(RemuxPlan.make(streams: streams, keyframes: [0, 4_000_000], start: 0, duration: 8_000_000, size: 0, device: .init()))
+        #expect(plan.tracks.filter { $0.kind == .subtitle }.map(\.stream.language) == languages)
+        // Each has a name of its own in the player's menu.
+        #expect(Set(plan.subtitleNames().values).count == languages.count)
+    }
+
     @Test func subtitleFilesJoinThePlan() throws {
         let streams = [Stream(index: 0, kind: .video, codec: "h264", width: 1920, height: 1080), Stream(index: 1, kind: .audio, codec: "aac", channels: 2)]
         var plan = try #require(RemuxPlan.make(streams: streams, keyframes: [0, 4_000_000, 8_000_000], start: 0, duration: 12_000_000, size: 0, device: .init()))
@@ -408,6 +431,20 @@ import VideoToolbox
         #expect(try await Remux.relisten(url) == nil)
     }
 
+    /// The listener iOS took back can still say it is ready: a stream opened then got an address that refuses (#9470).
+    @Test func aNewStreamIsNotGivenAPortThatRefuses() async throws {
+        let dead = OSAllocatedUnfairLock<Int?>(initialState: nil)
+        let server = RemuxServer(refuses: { url in dead.withLock { $0 == url.port } })
+        let first = try await server.base()
+        #expect(try await server.base() == first)
+        dead.withLock { $0 = first.port }
+        async let one = server.base()
+        async let two = server.base()
+        let (a, b) = try await (one, two)
+        #expect(a.port != first.port && a == b)
+        #expect(try await server.base() == a)
+    }
+
     @Test func subtitleFilesPlayAsSubtitlesOfTheStream() async throws {
         let srt = RangeServer.add("film-\(UUID().uuidString).srt", Data("1\n00:00:07,000 --> 00:00:07,500\n从文件来的字幕\n".utf8))
         let missing = URL(string: "https://cloud.test/missing.srt")!
@@ -539,6 +576,7 @@ import VideoToolbox
             let dovi = try #require(RemuxPlan.box("dvcC", in: initialization), "\(name)")
             #expect(RemuxPlan.doviCodec(dovi)?.codec == "dvh1.05.01" && Remux.isDolbyVision(url), "\(name)")
             #expect(Remux.hdrPicture(url)?.dolbyVision == true, "\(name)")
+            #expect(Remux.dolbyVisionSource(url)?.isDeclared == false, "\(name)")
         }
     }
 
@@ -599,6 +637,19 @@ import VideoToolbox
     }
 
     /// A download of Dolby Vision 7 in MKV becomes an MP4 of profile 8.1, as the repackager serves it.
+    /// A download with picture subtitles alone stays an MKV where HDR is shown: the MP4 would lose them (#10484).
+    @Test func aDownloadWithOnlyPictureSubtitlesKeepsThem() {
+        var video = RemuxPlan.Stream(index: 0, kind: .video, codec: "hevc")
+        video.width = 3840; video.height = 1600; video.colorTransfer = 16; video.bitDepth = 10; video.chroma = 420
+        let pictured = RemuxPlan.Stream(index: 1, kind: .subtitle, codec: "hdmv_pgs_subtitle")
+        var text = RemuxPlan.Stream(index: 2, kind: .subtitle, codec: "subrip")
+        text.isText = true
+        #expect(Rewrap.select([video, pictured], hevc: true, showsHDR: true) == nil)
+        #expect(Rewrap.select([video, pictured], hevc: true, showsHDR: false)?.dropped == [pictured])
+        #expect(Rewrap.select([video, pictured, text], hevc: true, showsHDR: true)?.streams == [video, text])
+        #expect(Rewrap.select([video], hevc: true, showsHDR: true)?.streams == [video])
+    }
+
     @Test func dolbyVision7IsRewrappedAs81() async throws {
         let target = FileManager.default.temporaryDirectory.appending(path: "rewrap-dv7-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: target) }
@@ -812,6 +863,16 @@ import VideoToolbox
         #expect(try await source.read(at: 0, count: 16).count == 16)
     }
 
+    /// A link a source reads on several connections (#10081) streams like a drive file once it told its length; a playlist
+    /// behind such a link is no file to read in pieces.
+    @Test func aRevealedLinkIsAFileUnlessItIsAPlaylist() async throws {
+        let file = RangeServer.add("revealed-\(UUID().uuidString).mkv", Data([0x1A, 0x45, 0xDF, 0xA3]) + Data(count: 5000))
+        let source = try #require(await EmbeddedJarHost.probeDirect(file, headers: ["X-Test": "1"], configuration: RangeServer.configuration))
+        #expect(source.length == 5004 && source.url == file && source.headers == ["X-Test": "1"])
+        let list = RangeServer.add("revealed-\(UUID().uuidString)", Data("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\na.ts\n".utf8))
+        #expect(await EmbeddedJarHost.probeDirect(list, headers: [:], configuration: RangeServer.configuration) == nil)
+    }
+
     @Test func aLinkThatSendsTheRestOfTheFileIsReadThroughOneResponse() async throws {
         let size = 12 << 20
         var bytes = Data(count: size)
@@ -900,6 +961,23 @@ import VideoToolbox
         #expect(await Remux.sniffedSource(playlist, headers: [:], configuration: RangeServer.configuration) == nil)
         let missing = URL(string: "https://cloud.test/chunk-\(UUID().uuidString)")!
         #expect(await Remux.sniffedSource(missing, headers: [:], configuration: RangeServer.configuration) == nil)
+    }
+
+    /// #9489: a plugin's own server took 5 to 10 s for each request, and opening an MKV made four. The first is read on,
+    /// and one near the end of the file also serves the jump back to the index.
+    @Test func aPluginServerIsAskedOnceForTheStartAndOnceForTheEnd() async throws {
+        #expect(Remux.asksWholeFile(URL(string: "http://127.0.0.1:19979/chunk?id=1")!))
+        #expect(!Remux.asksWholeFile(URL(string: "https://example.com/film.mkv")!))
+        let head = try Data(contentsOf: fixture("remux-copy.mkv")).prefix(4096)
+        let size = 24 << 20, bytes = head + Data(count: size - 4096)
+        let name = "chunk-\(UUID().uuidString)", link = RangeServer.add(name, bytes, trickle: true, pause: 20)
+        let source = try #require(await Remux.sniffedSource(link, headers: [:], configuration: RangeServer.configuration, wholeFile: true))
+        #expect(try await source.read(at: 0, count: 4096) == head)
+        #expect(RangeServer.requests(name) == 1)
+        #expect(try await source.read(at: Int64(size - 6000), count: 100).count == 100)
+        #expect(try await source.read(at: Int64(size - 250_000), count: 100).count == 100)
+        #expect(RangeServer.requests(name) == 2)
+        await source.close()
     }
 
     /// A drive's slow stretch uses up AVPlayer's own buffer, and segments made one at a time as it asked then came
@@ -1105,6 +1183,33 @@ import VideoToolbox
         let offset = mdhd.upperBound + (initAudio[mdhd.upperBound] == 1 ? 20 : 12)
         let rate = initAudio[offset..<offset + 4].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
         #expect(try firstDecodeTime(converted) >= rate * 11_500_000 / 1_000_000)
+    }
+
+    @Test func hlsRemuxFindsAudioPastDefaultFourMiBProbeWindow() throws {
+        let data = try Data(contentsOf: fixture("remux-hevc-ts-0.ts"))
+        let bytes = [UInt8](data)
+        var nonAudio = Data()
+        var audio = Data()
+        for at in stride(from: 0, to: bytes.count - bytes.count % 188, by: 188) {
+            let pid = (Int(bytes[at + 1] & 0x1F) << 8) | Int(bytes[at + 2])
+            if pid == 0x101 { audio.append(contentsOf: bytes[at..<at + 188]) }
+            else { nonAudio.append(contentsOf: bytes[at..<at + 188]) }
+        }
+        #expect(!audio.isEmpty)
+        // Push the first audio packet past tvm_open's default 4 MiB probesize with valid MPEG-TS null packets (PID 0x1FFF).
+        var nullPacket = [UInt8](repeating: 0xFF, count: 188)
+        nullPacket[0] = 0x47; nullPacket[1] = 0x1F; nullPacket[2] = 0xFF; nullPacket[3] = 0x10
+        var delayed = nonAudio
+        let target = (4 << 20) + (256 << 10)
+        while delayed.count < target { delayed.append(contentsOf: nullPacket) }
+        delayed.append(audio)
+
+        let output = try HLSRemux.repackage(delayed)
+        #expect(output.audio == "aac")
+        #expect(output.initializations[0]?.isEmpty == false)
+        #expect(output.initializations[1]?.isEmpty == false)
+        #expect(output.media[0]?.isEmpty == false)
+        #expect(output.media[1]?.isEmpty == false)
     }
 
     /// The HEVC MPEG-TS fixture served as HLS by `RangeServer` under names of its own. `edit` changes the playlist,
@@ -1523,7 +1628,7 @@ import VideoToolbox
     @Test func handOffKeepsTheSourceOpenAndLeavesDolbyVision5() async throws {
         let url = try await Remux.open(try Remux.fileSource(fixture("remux-dv5-reshape.mkv")), subtitles: [], headers: [:],
                                        session: RangeServer.session, translator: nil, device: .init(hdr: false))
-        #expect(!Remux.convertsHDRPicture(url))
+        #expect(!Remux.convertsHDRPicture(url) && Remux.dolbyVisionSource(url)?.isDeclared == true)
         let source = try #require(Remux.handOff(url))
         #expect(!Remux.isRemuxed(url) && Remux.handOff(url) == nil)
         // The repackager's thread winds down without closing the file.

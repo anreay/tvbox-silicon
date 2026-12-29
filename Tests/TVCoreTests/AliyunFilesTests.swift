@@ -113,7 +113,69 @@ import Testing
             #expect(status == 403)
         }
         _ = try await drive.stream("2:v1", name: "第1集.mkv")
-        #expect(AliyunStub.calls.suffix(3) == ["/v2/file/get_download_url", "cdn v1", "/v2/file/get_video_preview_play_info"])
+        // The original was asked for every way before the copy.
+        #expect(AliyunStub.calls.suffix(7) == ["/v2/file/get_download_url"] + Array(repeating: "cdn v1", count: AliyunFiles.mediaWays.count)
+            + ["/v2/file/get_video_preview_play_info", "cdn fhd.m3u8"])
+    }
+
+    /// An original the drive sends too slowly (#10035) gives way to the transcoded copy; one that keeps up doesn't.
+    @Test func aSlowOriginalGivesWayToTheTranscodedCopy() async throws {
+        AliyunStub.reset()
+        let saved = AliyunSaved("r1")
+        let drive = AliyunFiles(session: AliyunStub.session, load: { saved.token }, store: { saved.replace($0, with: $1) })
+        #expect(try await drive.stream("2:v1", name: "第1集.mkv").scheme == CloudStreams.scheme)
+        // 1,234,567 bytes over 100 s want 12 KB/s.
+        #expect(await !drive.playsCopy("2:v1", name: "第1集.mkv", speed: 20_000, duration: 100))
+        #expect(try await drive.stream("2:v1", name: "第1集.mkv").scheme == CloudStreams.scheme)
+        #expect(await drive.playsCopy("2:v1", name: "第1集.mkv", speed: 5_000, duration: 100))
+        let copy = try await drive.stream("2:v1", name: "第1集.mkv")
+        #expect(copy.lastPathComponent == "fhd.m3u8" && CloudStreams.driveCopy(copy)?.tooSlow == true)
+        // The copy refused: the original again.
+        AliyunStub.refuseCopies()
+        #expect(try await drive.stream("2:v1", name: "第1集.mkv").scheme == CloudStreams.scheme)
+    }
+
+    @Test func waitingTwentySecondsOfTheLastTwoMinutesIsSlow() {
+        let file = URL(string: "tvbox-files://file?drive=aliyun&id=1")!, next = URL(string: "tvbox-files://file?drive=aliyun&id=2")!
+        var slow = SlowOriginal(), said: [Int] = []
+        // Ten seconds of waiting, a minute of playing, ten more.
+        for second in 0...100 where slow.update(waiting: second <= 10 || second > 70, file: file, now: Double(second)) { said.append(second) }
+        #expect(said == [81])
+        slow = SlowOriginal()
+        // Short waits minutes apart, and the time the app was suspended, are not.
+        said = []
+        for minute in 0..<10 {
+            for second in 0...8 where slow.update(waiting: true, file: file, now: Double(minute * 130 + second)) { said.append(second) }
+        }
+        // Another episode starts over.
+        slow = SlowOriginal()
+        for second in 0...30 where slow.update(waiting: true, file: second <= 15 ? file : next, now: Double(second)) { said.append(second) }
+        #expect(said.isEmpty)
+    }
+
+    /// Both links refused (#9555): the server's reason is the error. A link taken another way plays with those headers.
+    @Test func aRefusedCopySaysWhyAndAnotherWayIsKept() async throws {
+        AliyunStub.reset()
+        let saved = AliyunSaved("r1")
+        let drive = AliyunFiles(session: AliyunStub.session, load: { saved.token }, store: { saved.replace($0, with: $1) })
+        AliyunStub.refuseEverything()
+        do {
+            _ = try await drive.stream("2:v1", name: "第1集.mkv")
+            Issue.record("a refused copy was handed to the player")
+        } catch TVError.unsupported(let message) {
+            #expect(message.contains("AccessDenied: denied by test"))
+        }
+        AliyunStub.reset()
+        AliyunStub.takeOnly("https://www.aliyundrive.com/")
+        let other = AliyunFiles(session: AliyunStub.session, load: { "r1" }, store: { _, _ in })
+        #expect(try await other.link("2:v1", name: "第1集.mkv").headers == ["Referer": "https://www.aliyundrive.com/"])
+    }
+
+    @Test func aRefusalIsLoggedByItsCodeAndMessageOnly() {
+        let answer = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>Request has expired.</Message><RequestId>secret</RequestId><HostId>bucket.host</HostId></Error>"
+        #expect(AliyunFiles.refusal(Data(answer.utf8)) == "AccessDenied: Request has expired.")
+        #expect(AliyunFiles.refusal(Data("<html>Forbidden</html>".utf8)) == nil)
+        #expect(AliyunFiles.refusal(Data()) == nil)
     }
 
     @Test func anExpiredTokenRefreshesAndAnUnknownDeviceRegistersAgain() async throws {
@@ -182,11 +244,17 @@ final class AliyunStub: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var sessions: [String: String] = [:]
     nonisolated(unsafe) private static var wrongSignatures = 0
     nonisolated(unsafe) private static var downloadsRefused = false
+    nonisolated(unsafe) private static var copiesRefused = false
+    nonisolated(unsafe) private static var page = AliyunFiles.referer
     static var calls: [String] { lock.withLock { log } }
     static var badSignatures: Int { lock.withLock { wrongSignatures } }
-    static func reset() { lock.withLock { log = []; spent = []; current = ""; sessions = [:]; wrongSignatures = 0; downloadsRefused = false } }
+    static func reset() { lock.withLock { log = []; spent = []; current = ""; sessions = [:]; wrongSignatures = 0; downloadsRefused = false; copiesRefused = false; page = AliyunFiles.referer } }
     /// The download server refuses the API's links (HTTP 403), as it did for #7566.
     static func refuseDownloads() { lock.withLock { downloadsRefused = true } }
+    static func refuseCopies() { lock.withLock { copiesRefused = true } }
+    static func refuseEverything() { lock.withLock { downloadsRefused = true; copiesRefused = true } }
+    /// The download server takes requests from this page only.
+    static func takeOnly(_ referer: String) { lock.withLock { page = referer } }
     static func expireAccess() { lock.withLock { current = "" } }
     static func forgetSessions() { lock.withLock { sessions = [:] } }
     static let session: URLSession = {
@@ -212,7 +280,7 @@ final class AliyunStub: URLProtocol, @unchecked Sendable {
         client.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                                              headerFields: ["Content-Type": "application/json"].merging(range) { $1 })!,
                            cacheStoragePolicy: .notAllowed)
-        client.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: answer))
+        client.urlProtocol(self, didLoad: (answer["xml"] as? String).map { Data($0.utf8) } ?? (try! JSONSerialization.data(withJSONObject: answer)))
         client.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -232,8 +300,9 @@ final class AliyunStub: URLProtocol, @unchecked Sendable {
         }
         if url.host() == "cdn.aliyun.test" {
             log.append("cdn \(url.lastPathComponent)")
-            let allowed = !downloadsRefused && request.value(forHTTPHeaderField: "Referer") == AliyunFiles.referer
-            return allowed ? (206, [:]) : (403, ["code": "AccessDenied"])
+            let copy = url.pathExtension == "m3u8"
+            let allowed = !(copy ? copiesRefused : downloadsRefused) && request.value(forHTTPHeaderField: "Referer") == page
+            return allowed ? (206, [:]) : (403, ["xml": "<Error><Code>AccessDenied</Code><Message>denied by test</Message></Error>"])
         }
         guard request.value(forHTTPHeaderField: "Authorization") == "Bearer " + current, !current.isEmpty else {
             if url.path != "/users/v1/users/device/create_session" { log.append(summary(url.path, body)) }

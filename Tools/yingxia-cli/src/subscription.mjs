@@ -2,7 +2,6 @@
 // pluginExtension, scriptURL; ScriptSniffing.swift). Keep these rules in step with the app.
 import { fetchBytes, toURL, SUBSCRIPTION_UA } from './fetch.mjs';
 import { decodeDocument } from './document.mjs';
-import { download } from './download.mjs';
 import { header as privateHeader } from './private-script.mjs';
 
 export function parseConfig(text) { return decodeDocument(Buffer.from(text, 'utf8')); }
@@ -19,7 +18,7 @@ export async function loadSubscription(input) {
         // the app imports directly) is not a subscription document: wrap it the way a
         // local spider file is wrapped, instead of failing with a JSON parse error.
         const file = origin.pathname.toLowerCase();
-        if (!/\.(m?js|py)$/.test(file)) throw error;
+        if (!/\.(m?js|py|yxjs|yxpy)$/.test(file)) throw error;
         // A name like `a%ZZ.js` survives `new URL` but makes decodeURIComponent throw. That would
         // replace the useful "not a subscription" error with a bare "URI malformed"; keep the raw
         // segment as the id instead (the app uses it as a source key, where a literal '%' is fine).
@@ -123,6 +122,16 @@ export function kindOf(site) {
     return runtime;
 }
 
+// A Yingxia private script (.yxjs/.yxpy, or a YXS1 head sniffing found under another name): sealed to a key
+// only Yingxia builds hold, so the CLI can neither read nor run it. Commands say so instead of linting the
+// sealed text as clean, or handing it to a host that dies on it with a bare SyntaxError.
+export function isPrivateScript(site) {
+    if (site?.privateScript) return true;
+    const api = String(site?.api ?? '').toLowerCase();
+    return api.endsWith('.yxjs') || api.includes('.yxjs?') || api.endsWith('.yxpy') || api.includes('.yxpy?');
+}
+export const PRIVATE_SCRIPT_MESSAGE = 'a Yingxia private script: only the Yingxia app can open it, so the CLI cannot lint, run or check it; check the plain source before sealing it';
+
 export function spiderURL(config, origin) {
     const spider = String(config.spider ?? '').split(';md5;')[0].trim();
     return spider ? toURL(spider, origin) : null;
@@ -176,20 +185,42 @@ export function sniffRuntime(data) {
     return COMIC_SOURCE.test(text) ? 'comic' : null;
 }
 
-// Type 3 sites whose api is a web address get downloaded once to see what they are: a Python spider, or a Venera
+// Type 3 sites whose api is a web address get looked at once to see what they are: a Python spider, or a Venera
 // comic source (which looks like a JavaScript TVBox source but runs on `class X extends ComicSource`).
-export async function sniffSites(sites, origin) {
-    await Promise.all(sites.map(async site => {
-        if (!isSiteEntry(site) || typeOf(site) !== 3 || site.detectedRuntime) return;
+// Only the head sniffRuntime reads is fetched — a subscription can name hundreds of spiders, and a
+// check of a few of them shouldn't pull every one whole, all at once — and the fetch stays out of the
+// shared download cache, so the host that later runs a chosen source still gets it entire.
+export const SNIFF_BYTES = 256 * 1024;
+export async function sniffSites(sites, origin, { concurrency = 16 } = {}) {
+    const queue = sites.filter(site => {
+        if (!isSiteEntry(site) || typeOf(site) !== 3 || site.detectedRuntime) return false;
         const runtime = runtimeOf(site);
-        if (runtime !== 'jar' && runtime !== 'javascript') return;
-        let url; try { url = toURL(scriptURL(site, origin), origin); } catch { return; }
-        if (!/^(https?|file):$/.test(url.protocol) || !/^(https?:|\.|\/)/.test(String(site.api).trim())) return;
-        try {
-            const found = sniffRuntime(await download(url));
-            if (found) site.detectedRuntime = found;
-        } catch { }
+        return runtime === 'jar' || runtime === 'javascript';
+    });
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, queue.length)) }, async () => {
+        while (next < queue.length) {
+            const site = queue[next++];
+            let url; try { url = toURL(scriptURL(site, origin), origin); } catch { continue; }
+            if (!/^(https?|file):$/.test(url.protocol) || !/^(https?:|\.|\/)/.test(String(site.api).trim())) continue;
+            try {
+                const data = (await fetchBytes(url, { timeout: 20000, limit: SNIFF_BYTES })).data;
+                if (privateHeader(data.subarray(0, 256).toString('utf8'))) site.privateScript = true;
+                const found = sniffRuntime(data);
+                if (found) site.detectedRuntime = found;
+            } catch { }
+        }
     }));
+}
+
+// The kinds a site could still turn out to be once sniffed: its own, and for a jar/JavaScript-looking
+// type 3 the Python or comic source sniffing may find inside it. A --runtime filter can drop a site
+// whose every possibility is unwanted before anything is fetched for it.
+export function possibleKinds(site) {
+    const kind = kindOf(site), runtime = runtimeOf(site);
+    const kinds = [kind, runtime];
+    if (typeOf(site) === 3 && (runtime === 'jar' || runtime === 'javascript')) kinds.push('python', 'comic', 'javascript');
+    return [...new Set(kinds)];
 }
 
 

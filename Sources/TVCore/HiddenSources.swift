@@ -23,7 +23,7 @@ import Observation
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let saved = defaults.stringArray(forKey: Self.storageKey) ?? []
+        let saved = defaults.packedList(forKey: Self.storageKey) ?? []
         keys = saved
         lookup = Set(saved)
         sourceKeys = Set(saved.compactMap(Self.sourceComponent))
@@ -50,6 +50,11 @@ import Observation
         !lookup.isEmpty && lookup.contains(key(site, origin: origin))
     }
 
+    /// Whether there are `sites` and every one of them is hidden.
+    public func containsAll(_ sites: [Site], origin: URL) -> Bool {
+        !sites.isEmpty && sites.allSatisfy { contains($0, origin: origin) }
+    }
+
     public func contains(_ context: PlaybackHistoryContext) -> Bool {
         guard !lookup.isEmpty else { return false }
         if lookup.contains(key(origin: context.origin, sourceKey: context.sourceKey)) { return true }
@@ -63,7 +68,7 @@ import Observation
     public func toggle(_ site: Site, origin: URL) {
         let key = key(site, origin: origin)
         if lookup.contains(key) { keys.removeAll { $0 == key } } else { keys.append(key) }
-        defaults.set(keys, forKey: Self.storageKey)
+        defaults.set(packedList: keys, forKey: Self.storageKey)
         revision += 1
         onChange?()
     }
@@ -72,7 +77,7 @@ import Observation
         let key = key(site, origin: origin)
         guard !lookup.contains(key) else { return }
         keys.append(key)
-        defaults.set(keys, forKey: Self.storageKey)
+        defaults.set(packedList: keys, forKey: Self.storageKey)
         revision += 1
         onChange?()
     }
@@ -92,7 +97,7 @@ import Observation
         }
         guard next != keys else { return }
         keys = next
-        defaults.set(keys, forKey: Self.storageKey)
+        defaults.set(packedList: keys, forKey: Self.storageKey)
         revision += 1
         onChange?()
     }
@@ -102,18 +107,36 @@ import Observation
         let next = EpisodeSkipSettings.rescope(keys, from: old, to: new)
         guard next != keys else { return }
         keys = next
-        defaults.set(keys, forKey: Self.storageKey)
+        defaults.set(packedList: keys, forKey: Self.storageKey)
         revision += 1
         onChange?()
     }
 
     /// The saved keys, in order, as iCloud sync compares them.
     public var savedKeys: [String] { keys }
+
+    /// Merges `saved` into another profile's saved list (#5614): keys that profile already hid
+    /// stay, duplicates are dropped, and nothing it hid on its own is unhidden. Returns how many
+    /// keys were added.
+    @discardableResult
+    public static func mergeSavedKeys(_ saved: [String], into defaults: UserDefaults) -> Int {
+        let existing = defaults.packedList(forKey: storageKey) ?? []
+        var seen = Set(existing)
+        let added = saved.filter { seen.insert($0).inserted }
+        guard !added.isEmpty else { return 0 }
+        defaults.set(packedList: existing + added, forKey: storageKey)
+        // A profile not opened since these one-time repairs would show the copied sources again on its first open: the
+        // viewer asked for them to be hidden.
+        defaults.set(true, forKey: autoRestoreKey)
+        defaults.set(true, forKey: builtInRestoreKey)
+        return added.count
+    }
+
     /// The list merged with other devices'.
     public func adopt(_ keys: [String]) {
         guard keys != self.keys else { return }
         self.keys = keys
-        defaults.set(keys, forKey: Self.storageKey)
+        defaults.set(packedList: keys, forKey: Self.storageKey)
         revision += 1
     }
 
@@ -124,7 +147,7 @@ import Observation
         let restored = Set(sites.filter(\.isBuiltIn).map { key($0, origin: origin) })
         if keys.contains(where: restored.contains) {
             keys.removeAll { restored.contains($0) }
-            defaults.set(keys, forKey: Self.storageKey)
+            defaults.set(packedList: keys, forKey: Self.storageKey)
             revision += 1
             onChange?()
         }
@@ -140,7 +163,7 @@ import Observation
         let restored = Set(sites.filter { health.failedRepeatedly($0, origin: origin) }.map { key($0, origin: origin) })
         if keys.contains(where: restored.contains) {
             keys.removeAll { restored.contains($0) }
-            defaults.set(keys, forKey: Self.storageKey)
+            defaults.set(packedList: keys, forKey: Self.storageKey)
             revision += 1
             onChange?()
         }

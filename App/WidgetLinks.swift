@@ -33,7 +33,16 @@ import WidgetData
     // MARK: Music
 
     static func music(_ command: WidgetMusicCommand, store: Store) {
-        guard !store.hiddenSections.contains(.music) else { return }
+        guard !store.hiddenSections.contains(.music) else {
+            // The button started the app: Music shows once the subscription is in.
+            if awaitsSubscription(store) {
+                Task {
+                    await subscription(store)
+                    if !store.hiddenSections.contains(.music) { music(command, store: store) }
+                }
+            }
+            return
+        }
         let music = store.music
         switch command {
         case .toggle:
@@ -76,6 +85,7 @@ import WidgetData
             // The app's pages start again for the new profile.
             try? await Task.sleep(for: .milliseconds(600))
         }
+        if needsSubscription(link, store: store) { await subscription(store) }
         switch link {
         case let .watch(id, _):
             if let entry = store.visibleHistory.first(where: { $0.context.id == id }) { store.resume(entry) } else { show(.home, store) }
@@ -118,6 +128,31 @@ import WidgetData
         }
     }
 
+    /// Whether a link opens something only the subscription brings. A tap that starts the app arrives before it has
+    /// loaded: the title then had no source and Music was still hidden, so the app only opened on Watch Now (#10197).
+    private static func needsSubscription(_ link: WidgetLink, store: Store) -> Bool {
+        switch link {
+        case let .watch(id, _):
+            guard let entry = store.visibleHistory.first(where: { $0.context.id == id }) else { return false }
+            return entry.context.sourceKey != CloudFiles.sourceKey && (entry.completed || DownloadLibrary.shared.completedItem(for: entry.context) == nil)
+        case .favorite, .channel: return true
+        case let .section(section): return store.hiddenSections.contains(appSection(section))
+        case .nowPlaying, .likedSongs, .song: return store.hiddenSections.contains(.music)
+        case .comic: return store.hiddenSections.contains(.manga)
+        case .novel: return store.hiddenSections.contains(.novels)
+        case .show, .upNext, .calendar: return false
+        }
+    }
+
+    private static func awaitsSubscription(_ store: Store) -> Bool {
+        store.subscription == nil && store.subscriptions.contains(where: \.enabled)
+    }
+
+    /// Waits for the subscription, up to 10 s; not at all without one.
+    private static func subscription(_ store: Store) async {
+        for _ in 0..<100 where awaitsSubscription(store) { try? await Task.sleep(for: .milliseconds(100)) }
+    }
+
     private static func appSection(_ section: WidgetSection) -> AppSection {
         switch section {
         case .home: .home
@@ -151,7 +186,7 @@ import WidgetData
 /// Global Search, a source's page, Play a URL and Continue Watching, reached from other apps and Shortcuts.
 @MainActor enum AppLinkBridge {
     /// What a link did, for a shortcut to say when it couldn't.
-    enum Outcome { case done, noSource, noHistory, searchOff }
+    enum Outcome { case done, noSource, noHistory, noReading, searchOff }
 
     /// The app's store, for the Shortcuts actions, which run outside any view. Set at launch (`WidgetBridge.connect`),
     /// before an action that opened the app runs.
@@ -196,6 +231,26 @@ import WidgetData
             }
             store.resume(entry)
             return .done
+        case .continueReading:
+            // Whichever was read most recently: a shelf book (audiobooks too) or a comic (#8377).
+            let book = NovelLibrary.shown(NovelStore.shared.shelf).max { $0.updated < $1.updated }
+            let comic = MangaStore.shared.history.max { $0.updated < $1.updated }
+            if let comic, book == nil || comic.updated > book!.updated {
+                await push(Route { AnyView(MangaDetailView(comic: comic.comic, continuesReading: true)) }, in: .manga, store)
+            } else if let book {
+                await push(Route { AnyView(NovelDetailView(book: book.book, continuesReading: true)) }, in: .novels, store)
+            } else {
+                show(.novels, store)
+                return .noReading
+            }
+            return .done
+        }
+    }
+
+    /// A section, or Watch Now when this build hides it.
+    private static func push(_ route: Route, in section: AppSection, _ store: Store) async {
+        do { try await AgentNavigator.push(route, in: section, store: store) } catch {
+            try? await AgentNavigator.push(route, in: .home, store: store)
         }
     }
 

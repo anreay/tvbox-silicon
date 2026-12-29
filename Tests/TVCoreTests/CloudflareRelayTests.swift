@@ -119,6 +119,30 @@ import Testing
         #expect(MangaHTTP.isChallenge(check, Data()))
         let page = HTTPURLResponse(url: request.url, statusCode: 200, httpVersion: nil, headerFields: [:])!
         #expect(!MangaHTTP.isChallenge(page, Data("ok".utf8)))
+        // A page that loaded under a path holding "challenge" is not the check either, whatever
+        // header rides along: the relay's statuses (403/429/503) gate the comic side too, so a
+        // loaded page never sends the viewer through a check that forgets the earned clearance.
+        let loaded = HTTPURLResponse(url: URL(string: "https://www.comicbox.xyz/challenge/1")!, statusCode: 200,
+                                     httpVersion: nil, headerFields: ["cf-mitigated": "challenge"])!
+        #expect(!MangaHTTP.isChallenge(loaded, Data("ok".utf8)))
+        let redirected = HTTPURLResponse(url: URL(string: "https://www.comicbox.xyz/cdn-cgi/challenge-platform/x")!,
+                                         statusCode: 503, httpVersion: nil, headerFields: [:])!
+        #expect(MangaHTTP.isChallenge(redirected, Data()))
+        let opened = HTTPURLResponse(url: redirected.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!
+        #expect(MangaHTTP.isChallenge(opened, Data()))
+    }
+
+    /// MangaDex sends a browser's request on to a check page of its own, which loads (200). It is asked again as a
+    /// plain client, without being taken for a Cloudflare check.
+    @Test func aMoveToTheSitesOwnCheckIsNoticed() {
+        func page(_ url: String) -> HTTPURLResponse { HTTPURLResponse(url: URL(string: url)!, statusCode: 200, httpVersion: nil, headerFields: [:])! }
+        let asked = URL(string: "https://api.mangadex.org/manga?limit=1")!
+        let check = page("https://mangadex.org/edge/challenge?src=abc")
+        #expect(MangaHTTP.movedToCheck(asked, check))
+        #expect(!MangaHTTP.isChallenge(check, Data()))
+        #expect(!MangaHTTP.movedToCheck(asked, page(asked.absoluteString)))
+        #expect(!MangaHTTP.movedToCheck(asked, page("https://api.mangadex.org/comic/challenge-1")))
+        #expect(!MangaHTTP.movedToCheck(URL(string: "https://a.com/challenge")!, page("https://www.a.com/challenge")))
     }
 
     /// A global search's check stays out of sight (#8126), and its failure doesn't refuse the site: opening the

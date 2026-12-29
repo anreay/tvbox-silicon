@@ -57,6 +57,52 @@ struct PlayerEngineTests {
         #expect(!PlayerEngine.aether.applying(aetherRuns: false, mpvStandsIn: false).readsDirectly(failed: []))
     }
 
+    /// #9746: TrueHD Atmos and DTS:X keep their heights in AetherEngine, once the switch is on.
+    @Test func automaticPlaysLosslessObjectsInAetherEngineWhenAsked() {
+        func plays(_ objects: Bool = true, engine: PlayerEngine = .automatic, isOn: Bool = true, runs: Bool = true, converts: Bool = false,
+                   failed: Set<PlayerEngine> = [], system: Bool = true, hardware: Bool = true) -> Bool {
+            ObjectAudio.playsInAether(objects, engine: engine, isOn: isOn, aetherRuns: runs, convertsPicture: converts, failed: failed,
+                                      systemPlaysIt: system, hardwareHEVC: hardware)
+        }
+        #expect(plays())
+        #expect(!plays(false) && !plays(isOn: false) && !plays(runs: false) && !plays(converts: true))
+        #expect(!plays(failed: [.aether]) && !plays(system: false) && !plays(hardware: false))
+        for engine in [PlayerEngine.avPlayer, .mpv, .aether] { #expect(!plays(engine: engine)) }
+        let defaults = UserDefaults(suiteName: "object-audio-\(UUID().uuidString)")!
+        #expect(!ObjectAudio.isOn(defaults))
+        defaults.set(true, forKey: ObjectAudio.key)
+        #expect(ObjectAudio.isOn(defaults))
+        func objects(_ codec: String, _ profile: Int) -> Bool {
+            RemuxPlan.Stream(index: 1, kind: .audio, codec: codec, profile: profile, channels: 8).hasLosslessObjects
+        }
+        #expect(objects("truehd", 30) && objects("dts", 61) && objects("dts", 62))
+        #expect(!objects("truehd", -99) && !objects("dts", 60) && !objects("eac3", 30))
+    }
+
+    /// Binaural sound is for headphones alone, and not those the system plays Spatial Audio on.
+    @Test func headphoneSurroundFitsOnlyPlainHeadphones() {
+        func fits(_ outputs: (String, Bool)...) -> Bool { HeadphoneSurround.fits(outputs.map { .init(port: $0.0, spatial: $0.1) }) }
+        #expect(fits(("Headphones", false)) && fits(("BluetoothA2DPOutput", false)) && fits(("USBAudio", false)))
+        #expect(!fits(("BluetoothA2DPOutput", true)) && !fits())
+        for port in ["Speaker", "HDMIOutput", "AirPlay", "CarAudio"] { #expect(!fits((port, false))) }
+        #expect(!fits(("Headphones", false), ("AirPlay", false)))
+        #expect(HeadphoneSurround.isAppleBluetooth(modelUID: "2014 4c") && HeadphoneSurround.isAppleBluetooth(modelUID: "200E 004C"))
+        for model in [nil, "", "Speaker", "iPhone Mic", "ce6 54c", "4c"] { #expect(!HeadphoneSurround.isAppleBluetooth(modelUID: model)) }
+        let defaults = UserDefaults(suiteName: "headphone-surround-\(UUID().uuidString)")!
+        #expect(!HeadphoneSurround.isOn(defaults))
+        defaults.set(true, forKey: HeadphoneSurround.key)
+        #expect(HeadphoneSurround.isOn(defaults))
+    }
+
+    /// Dolby Vision 5 has no picture mpv can show in its colours, nor AetherEngine when the container leaves it out
+    /// (#10113): green and purple. Those stay with AVPlayer.
+    @Test func dolbyVision5StaysWithAnEngineThatShowsItsColors() {
+        let declared = DolbyVisionSource(profile: 5, enhancement: 0), bare = DolbyVisionSource(profile: 5, enhancement: 0, isDeclared: false)
+        #expect([PlayerEngine.avPlayer, .mpv, .aether].map(declared.showsColors) == [true, false, true])
+        #expect([PlayerEngine.avPlayer, .mpv, .aether].map(bare.showsColors) == [true, false, false])
+        #expect(DolbyVisionSource(profile: 8, enhancement: 0, isDeclared: false).showsColors(in: .mpv))
+    }
+
     /// Dolby Vision 7 with a full enhancement layer plays in AetherEngine (both layers composed) when the engine is
     /// Automatic and Full Dolby Vision (FEL) is on (by default); a minimal layer, other profiles, a chosen engine, the
     /// switch off, or an AetherEngine that can't run or has failed keep the usual choice.

@@ -255,6 +255,10 @@ public enum TMDBMatch {
         public var otherNames: [String]? = nil
         /// Other sites' scores (IMDb, Trakt, Rotten Tomatoes…), when the Worker has them. Absent in older caches.
         public var ratings: ExternalRatings? = nil
+
+        /// A series' episodes over all its numbered seasons (#9437), those still to air included when TMDB lists them.
+        /// Specials (season 0) don't count; 0 when TMDB has no count.
+        public var totalEpisodes: Int { seasons.reduce(0) { $0 + ($1.number > 0 ? max(0, $1.episodeCount) : 0) } }
     }
 
     public struct Match: Codable, Hashable, Sendable {
@@ -403,9 +407,8 @@ public extension TMDBMatch.Details {
         guard let season, !season.episodes.isEmpty else { return names.map { _ in nil } }
         let byNumber = Dictionary(season.episodes.map { ($0.number, $0) }, uniquingKeysWith: { first, _ in first })
         let numbers = names.map(TMDBMatch.episodeNumber)
-        let numbered = numbers.compactMap { $0 }
         // Most names carry a number, and different ones: go by them. Otherwise go by position.
-        let useNumbers = numbered.count * 10 >= names.count * 6 && Set(numbered).count * 10 >= numbered.count * 8
+        let useNumbers = Self.goesByNumber(numbers)
         // Unless two names say they are the same episode (2026-11-19 第6期上 and 第6期下): the list then holds parts or
         // cuts of episodes, not TMDB's episodes one by one, and its order lines up with none of them. Going by position
         // gave the parts other episodes' pictures, names and lengths (#1577).
@@ -425,6 +428,35 @@ public extension TMDBMatch.Details {
                 return byNumber[number - before] ?? (numbering == .absolute ? nil : byNumber[number])
             }
             return byNumber[number]
+        }
+    }
+
+    private static func goesByNumber(_ numbers: [Int?]) -> Bool {
+        let numbered = numbers.compactMap { $0 }
+        return numbered.count * 10 >= numbers.count * 6 && Set(numbered).count * 10 >= numbered.count * 8
+    }
+
+    /// TMDB's episode for each number the source gives its episodes, from the lines whose names line up by number (#8564).
+    /// Lines of one video hold the same episodes, so another line's 第3集 is that episode as well.
+    func numberedEpisodes(in lines: [[String]], numbering: TMDBMatch.Numbering, offset: Int = 0) -> [Int: TMDBMatch.EpisodeInfo] {
+        var result: [Int: TMDBMatch.EpisodeInfo] = [:]
+        for names in lines {
+            let numbers = names.map(TMDBMatch.episodeNumber)
+            guard Self.goesByNumber(numbers) else { continue }
+            for (number, info) in zip(numbers, episodes(for: names, numbering: numbering, offset: offset)) {
+                if let number, let info, result[number] == nil { result[number] = info }
+            }
+        }
+        return result
+    }
+
+    /// The episodes of a line none of whose names lined up, such as a drive's with each episode in two sizes, by the
+    /// numbers another line gave (`numberedEpisodes`). Only a name that says which whole episode it is: a part (第6期上) or
+    /// an extra (第1集 花絮) isn't that episode, and one marked with another season (S02E01) is another's.
+    func episodes(for names: [String], sharing known: [Int: TMDBMatch.EpisodeInfo]) -> [TMDBMatch.EpisodeInfo?] {
+        names.map { name in
+            guard !known.isEmpty, let number = TMDBMatch.wholeEpisodeNumber(name, season: season?.number) else { return nil }
+            return known[number]
         }
     }
 }
@@ -450,15 +482,33 @@ extension TMDBMatch {
             // "4KHQHDR60FPS" as 60 (#4096).
             if let before = text[..<match.range.lowerBound].last, before.isASCII, before.isLetter { continue }
             if text[match.range.upperBound...].prefix(3).lowercased() == "fps" { continue }
+            // Nor is a codec written apart: a film's "H.265" was episode 265 (#9968).
+            if (263...266).contains(value), text[..<match.range.lowerBound].contains(codecPrefix) { continue }
             if digits.count == 4, (1900...2100).contains(value) { continue }
             return value
         }
         return nil
     }
 
+    /// The episode number a picture tile should say beside the episode's title (#5087): TMDB's, where the source's own
+    /// name says none, or where TMDB's title leads (`titled`) and the name under it is a long file name, whose number
+    /// is lost in it or cut off. Nil where a short name (第1集, 01) already reads as the number.
+    public static func tileNumber(_ number: Int?, name: String, titled: Bool) -> Int? {
+        guard let number, number > 0 else { return nil }
+        let says = episodeNumber(name) != nil || name.contains(writtenEpisode)
+        return says && (!titled || name.count <= 8) ? nil : number
+    }
+
     /// The episode number a name gives after S01E, EP, E or 第 (第6期上, E06), not one that only happens to be in it.
     static func statedEpisodeNumber(_ name: String) -> Int? {
         stated(in: withoutSizeTag(name))?.value
+    }
+
+    /// `statedEpisodeNumber` for a name that is that episode, whole, of `season`; nil for a part, an extra or another season's.
+    static func wholeEpisodeNumber(_ name: String, season: Int?) -> Int? {
+        guard let number = statedEpisodeNumber(name), !name.contains(episodePart), !name.contains(episodeExtra) else { return nil }
+        if let season, let mark = name.firstMatch(of: seasonMark), Int(mark.1) != season { return nil }
+        return number
     }
 
     /// A leading size tag dropped: "[1.18GB] S01E41.mkv".
@@ -482,7 +532,13 @@ extension TMDBMatch {
     // [0-9], not \d: Swift's \d takes 一 and 十 too, so 第一季 read as an episode mark without a number.
     nonisolated(unsafe) private static let seasonEpisode = /[Ss][0-9]{1,2}\s*[Ee][Pp]?\s*([0-9]+)/
     nonisolated(unsafe) private static let episodeMark = /(?:第|[Ee][Pp]?\s*)([0-9]+)/
+    /// The H of "H.265", right before its number.
+    nonisolated(unsafe) private static let codecPrefix = /(?:^|[^A-Za-z0-9])[HhXx][ ._-]$/
     nonisolated(unsafe) private static let digitRun = /[0-9]+(?:\.[0-9]+)?/
+    nonisolated(unsafe) private static let seasonMark = /[Ss]([0-9]{1,2})\s*[Ee]/
+    /// 第6期上, 第5期（上）, 第3集下集; not 第3集中字, whose 中 starts a word.
+    nonisolated(unsafe) private static let episodePart = /[集话話回期]\s*[（(【\[]?\s*[上中下](?:[集部篇]|(?!\p{L}))/
+    nonisolated(unsafe) private static let episodeExtra = /预告|預告|花絮|彩蛋|片花|加更|纯享|純享|抢先|搶先|抢鲜|[Tt]railer|[Pp]review/
     /// 第三集: another number in the name isn't the episode.
     nonisolated(unsafe) private static let writtenEpisode = /第[零〇一二两三四五六七八九十百]+[集话話回期]/
 
@@ -529,7 +585,7 @@ public actor TMDBMatchStore {
     init(database: @escaping @autoclosure @Sendable () -> Database? = LookupDatabase.shared, choicesURL: URL? = nil,
          choicesDatabase: (@Sendable () -> Database?)? = nil) {
         opener = database
-        self.choicesURL = choicesURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "tmdb-choices.json")
+        self.choicesURL = choicesURL ?? URL.keptFiles.appending(path: "tmdb-choices.json")
         if let choicesDatabase {
             choicesOpener = choicesDatabase
         } else if choicesURL == nil {

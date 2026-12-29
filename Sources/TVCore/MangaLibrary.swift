@@ -27,11 +27,22 @@ public enum MangaLibrary {
         /// Which half of a split spread was showing ("left"/"right"); nil for a whole page, and for
         /// progress saved before halves were kept.
         public var part: String?
+        /// Chapters after the one being read, in its own group (`MangaDetails.groupEnds`). Nil where the groups weren't
+        /// known, and for progress saved before it was kept: `chapterCount` counts every group.
+        public var chaptersLeft: Int?
         public var updated: Date
         public var id: String { comic.identity }
-        public init(comic: MangaComic, chapterID: String?, chapterTitle: String, chapterIndex: Int, chapterCount: Int, page: Int, pageCount: Int, part: String? = nil, updated: Date = Date()) {
+        /// For the cover's corner badge (#10023): the chapter in hand isn't counted, and an unknown or finished list
+        /// leaves none.
+        public var remainingChapters: Int { max(0, chaptersLeft ?? 0) }
+        /// The chapters after `index` in its group; nil when `groupEnds` doesn't reach it.
+        public static func chaptersLeft(after index: Int, groupEnds: [Int]) -> Int? {
+            guard index >= 0, let end = groupEnds.first(where: { $0 > index }) else { return nil }
+            return end - index - 1
+        }
+        public init(comic: MangaComic, chapterID: String?, chapterTitle: String, chapterIndex: Int, chapterCount: Int, page: Int, pageCount: Int, part: String? = nil, chaptersLeft: Int? = nil, updated: Date = Date()) {
             self.comic = comic; self.chapterID = chapterID; self.chapterTitle = chapterTitle; self.chapterIndex = chapterIndex
-            self.chapterCount = chapterCount; self.page = page; self.pageCount = pageCount; self.part = part; self.updated = updated
+            self.chapterCount = chapterCount; self.page = page; self.pageCount = pageCount; self.part = part; self.chaptersLeft = chaptersLeft; self.updated = updated
         }
     }
 
@@ -40,6 +51,32 @@ public enum MangaLibrary {
         public var added: Date
         public var id: String { comic.identity }
         public init(comic: MangaComic, added: Date = Date()) { self.comic = comic; self.added = added }
+    }
+
+    /// How Favorites are ordered (#4720), as the novel bookshelf sorts: updates first (the order
+    /// the page has always shown, passed in), by title, by when each was added, or by when each
+    /// was last read (#6857, as the bookshelf's Recently Read).
+    public enum FavoriteSort: String, CaseIterable, Sendable {
+        case updates, title, added, recentlyRead
+    }
+    /// `lastRead`: when each comic was last read, by identity (`Progress.updated`); a favorite
+    /// never read, or fallen out of the history, sorts after the read ones, newest added first.
+    public static func sorted(_ favorites: [Favorite], by sort: FavoriteSort,
+                              lastRead: [String: Date] = [:]) -> [Favorite] {
+        switch sort {
+        case .updates: favorites
+        case .title: favorites.sorted { $0.comic.title.localizedStandardCompare($1.comic.title) == .orderedAscending }
+        case .added: favorites.sorted { $0.added > $1.added }
+        case .recentlyRead:
+            favorites.sorted {
+                switch (lastRead[$0.id], lastRead[$1.id]) {
+                case let (a?, b?): a != b ? a > b : $0.added > $1.added
+                case (_?, nil): true
+                case (nil, _?): false
+                case (nil, nil): $0.added > $1.added
+                }
+            }
+        }
     }
 
     /// One chapter of a comic kept to come back to (#3721).
@@ -271,15 +308,20 @@ public actor MangaImages {
     public func data(source: String, url: String, kind: Kind, comic: String? = nil, chapter: String? = nil, keeps: Bool = true) async throws -> Data {
         try Task.checkCancellation()
         if let saved = Self.saved(source: source, url: url, kind: kind, comic: comic, chapter: chapter) { return saved }
-        let request = MangaImageRequest(source: source, url: url, page: kind == .page, comic: comic, chapter: chapter)
+        let request = MangaImageRequest(source: source, url: url, page: kind == .page, comic: comic, chapter: chapter,
+                                        extensionPage: kind == .page && MangaSources.shared.installed(source)?.isTachiyomi == true)
         // A comic of Cloud Files reads its pages from the archive or folder, and keeps them here unless they are on
         // this device already.
         if ComicFiles.handles(source) || MangaSources.shared.installed(source)?.isFile == true, ComicFiles.isLocal(url) {
             return try await work.data(key: request.key, page: request.page) { try await ComicFiles.data(url) }
         }
         if let cached = Self.cachedData(request) { try Task.checkCancellation(); return cached }
-        var thumbnail: Thumbnail?
-        if kind == .cover, !ComicFiles.handles(source) {
+        var thumbnail: Thumbnail?, keeps = keeps
+        if kind == .cover, !ComicFiles.handles(source), MangaSources.shared.installed(source) == nil {
+            // A shelf synced from another device holds comics of sources this one hasn't got: with no source to ask, the
+            // cover is fetched from its address as it stands. Not kept, in case the source would have named another.
+            keeps = false
+        } else if kind == .cover, !ComicFiles.handles(source) {
             thumbnail = try await coverRequest(source: source, url: url)
         }
         do {
@@ -344,7 +386,11 @@ public actor MangaImages {
             guard let target = URL(string: url) ?? url.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) else {
                 throw TVError.unsupported(L10n.text("The page address is invalid."))
             }
-            request = MangaHTTP.Request(url: target)
+            // A Python spider's page loads with the header its `playerContent` answer
+            // carried for this image; a cover, and every other source's page, as before.
+            let headers = kind == .page && MangaSources.shared.installed(source)?.isPython == true
+                ? ComicPythonSource.headers(forPage: url) : [:]
+            request = MangaHTTP.Request(url: target, headers: headers)
         }
         // A Komga cover or page loads with its server account alone: no cookies
         // from the sources' jar are sent, and none the server sets are kept there.
@@ -355,30 +401,58 @@ public actor MangaImages {
             }
         }
         defer { if let config { Task { await runtime.release(source, config: config.id) } } }
-        var (data, response) = try await MangaHTTP.data(request, maximumBytes: maximumBytes)
-        if !(200..<300).contains(response.statusCode), let failed = config, failed.onLoadFailed,
-           var retry = await runtime.retryConfig(source, config: failed.id) {
-            // The retry config takes over whole — its request (method and body included)
-            // and its onResponse/modifyImage below, not the failed config's flags.
+        // One attempt whole: the fetch, then the config's onResponse/modifyImage, then
+        // the is-it-a-picture check. A challenge page answered 200 fails only that last
+        // check, after decryption had its chance, so the retry decision waits for it.
+        func attempt(_ config: MangaRuntime.ImageConfig?, _ request: MangaHTTP.Request) async throws -> Data {
+            var (data, response) = try await MangaHTTP.data(request, maximumBytes: maximumBytes)
+            guard (200..<300).contains(response.statusCode) else { throw TVError.http(response.statusCode) }
+            try Task.checkCancellation()
+            if let config, config.onResponse { data = try await runtime.transformResponse(source, config: config.id, data: data) }
+            if let address = config?.extensionPage {
+                data = try await TachiyomiPage.handled(data, key: source, url: address, type: response.value(forHTTPHeaderField: "Content-Type"))
+            }
+            guard data.count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            try Task.checkCancellation()
+            if let config, config.modifyImage, let image = Self.decode(data) {
+                let modified = try await runtime.modify(source, config: config.id, image: image)
+                if let encoded = Self.encode(modified) { data = encoded }
+            }
+            guard data.count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            try Task.checkCancellation()
+            guard CGImageSourceCreateWithData(data as CFData, nil).map({ CGImageSourceGetCount($0) > 0 }) == true else {
+                throw MangaNotAnImage()
+            }
+            return data
+        }
+        do {
+            return try await attempt(config, request)
+        } catch {
+            // #8812 asked onLoadFailed only for a non-2xx answer. A DNS or timeout
+            // failure throws before any status exists, and a 200 challenge page throws
+            // MangaNotAnImage above; both are the load failing, so both ask — once.
+            // The retry config takes over whole, its request (method and body included)
+            // and its onResponse/modifyImage, not the failed config's flags, and no
+            // header of the failed request is carried to the retry's address. Its own
+            // failure propagates: never a second ask, so a config that always answers
+            // another config cannot loop. Cancellation and the size bound are not
+            // load failures to retry past.
+            guard Self.retryable(error), let failed = config, failed.onLoadFailed,
+                  var retry = await runtime.retryConfig(source, config: failed.id) else { throw error }
             retry.request.isolatedCookies = request.isolatedCookies
             config = retry
-            (data, response) = try await MangaHTTP.data(retry.request, maximumBytes: maximumBytes)
+            return try await attempt(retry, retry.request)
         }
-        guard (200..<300).contains(response.statusCode) else { throw TVError.http(response.statusCode) }
-        try Task.checkCancellation()
-        if let config, config.onResponse { data = try await runtime.transformResponse(source, config: config.id, data: data) }
-        guard data.count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
-        try Task.checkCancellation()
-        if let config, config.modifyImage, let image = decode(data) {
-            let modified = try await runtime.modify(source, config: config.id, image: image)
-            if let encoded = encode(modified) { data = encoded }
-        }
-        guard data.count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
-        try Task.checkCancellation()
-        guard CGImageSourceCreateWithData(data as CFData, nil).map({ CGImageSourceGetCount($0) > 0 }) == true else {
-            throw MangaNotAnImage()
-        }
-        return data
+    }
+
+    /// The load failures `onLoadFailed` is asked about: a refusal status, bytes that
+    /// are not a picture, and the network never answering at all.
+    static func retryable(_ error: Error) -> Bool {
+        if error is MangaNotAnImage { return true }
+        if case TVError.http(_) = error { return true }
+        guard let problem = error as? URLError else { return false }
+        return [.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .networkConnectionLost,
+                .notConnectedToInternet, .timedOut, .secureConnectionFailed, .badServerResponse].contains(problem.code)
     }
 
     static func decode(_ data: Data) -> CGImage? {

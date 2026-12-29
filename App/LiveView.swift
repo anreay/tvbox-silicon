@@ -1,5 +1,10 @@
+import os
 import SwiftUI
 import TVCore
+
+private enum FavoriteChannelShortcuts {
+    static let key = "live.showsFavoriteChannels"
+}
 
 struct LiveView: View {
     @Environment(Store.self) private var store
@@ -14,6 +19,7 @@ struct LiveView: View {
     @AppStorage("liveSearchHistory", store: Profiles.shared.currentDefaults) private var historyData = Data()
     /// Play Last Channel (#3985): Live TV opens on the channel watched last.
     @StoredSetting(LastLiveChannel.resumeKey) private var playsLastChannel = false
+    @StoredSetting(FavoriteChannelShortcuts.key) private var showsFavoriteChannels = false
     /// Play Last Channel ran when the tab first showed; coming back from a playlist or the player doesn't run it again.
     @State private var resumedOnAppear = false
     @State private var resuming = false
@@ -35,7 +41,11 @@ struct LiveView: View {
                                                remove: { historyData = SearchHistory.encode(SearchHistory.removing($0, from: past)) }) { item in
                                     query = item; remember(item); searchFocused = false
                                 }
+                                RecentLiveRow()
                                 LiveSourceGrid(sources: sources, grouped: true)
+                                if showsFavoriteChannels, !store.visibleFavorites(.live).isEmpty {
+                                    favoriteChannels
+                                }
                                 #if os(tvOS)
                                 // No toolbar on Apple TV: the way to hide a platform or bring one back is where the list ends.
                                 RouteLink { LiveSourcesEditor(presented: false) } label: {
@@ -59,7 +69,7 @@ struct LiveView: View {
                         }
                     }.pageContainer()
                 }
-                .catalogSearchable(text: $query, prompt: L10n.text("Search live rooms and channels"))
+                .browseSearchable(text: $query, prompt: L10n.text("Search live rooms and channels"))
                 #if !os(tvOS)
                 .searchFieldFocused($searchFocused)
                 #endif
@@ -100,6 +110,14 @@ struct LiveView: View {
         #if !os(tvOS)
         .toolbar {
             // Hiding a platform, bringing one back, and adding or removing a playlist (#601, #837).
+            #if os(iOS)
+            // Opens the playlists page Sources has, with its Add already up: no scrolling to its end (#10556).
+            ToolbarItem(placement: .primaryAction) {
+                RouteLink { LiveSourcesEditor(presented: false, adds: true) } label: { Image(systemName: "plus") }
+                    .accessibilityLabel(L10n.text("Add Live Playlist"))
+                    .accessibilityIdentifier("live.addPlaylist")
+            }
+            #endif
             if !store.allLiveSources.isEmpty {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !store.checkablePlaylists.isEmpty {
@@ -121,6 +139,22 @@ struct LiveView: View {
 }
 
 extension LiveView {
+    /// Only the current profile's existing favorites, using the same lineup as the Favorites page.
+    private var favoriteChannels: some View {
+        VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+            SectionHeader(title: L10n.text("Favorite Channels"))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.cardMin), spacing: 12)], spacing: 12) {
+                ForEach(store.visibleFavorites(.live)) { item in
+                    if case .live(let channel) = item {
+                        ChannelCard(channel: channel, shortcut: true) { store.watchFavorite($0) }
+                    }
+                }
+            }
+        }
+        .tvFocusSection()
+        .accessibilityIdentifier("live.favoriteChannels")
+    }
+
     /// Plays the channel watched last, from its playlist as it loads now, so Previous/Next Channel and the channel list
     /// work as if it had been picked there (#3985). Nothing when the switch is off, something already plays, the
     /// playlist is gone or hidden, or the playlist no longer lists the channel. A playlist that can't be loaded right now
@@ -131,15 +165,141 @@ extension LiveView {
               let source = store.liveSources.first(where: { $0.id == last.source }) else { return }
         resuming = true
         defer { resuming = false }
-        var channel = last.channel, lineup = LiveLineup(title: source.name, channels: [last.channel]), guide: LiveGuide?
-        if let playlist = try? await HTTPClient().playlist(source) {
-            guard let found = last.match(in: playlist.channels) else { return }
-            channel = found
-            lineup = LiveLineup(title: source.name, channels: playlist.channels)
-            guide = LiveGuide.forPlaylist(source, named: playlist.guide, channels: playlist.channels, in: store)
+        guard let playlist = try? await HTTPClient().playlist(source) else {
+            guard !Task.isCancelled, store.playing == nil else { return }
+            return store.watch(last.channel, in: LiveLineup(title: source.name, channels: [last.channel]), source: source)
         }
-        guard !Task.isCancelled, store.playing == nil else { return }
-        store.watch(channel, in: lineup, guide: guide, source: source)
+        guard let found = last.match(in: playlist.channels), !Task.isCancelled, store.playing == nil else { return }
+        store.watch(found, from: playlist, of: source)
+    }
+}
+
+/// A playlist as `HTTPClient.playlist` loads it.
+typealias LivePlaylist = (channels: [Channel], guide: String?)
+
+extension Store {
+    /// Plays a playlist's channel as its channel list does, with the rest of the playlist and its guide.
+    func watch(_ channel: Channel, from playlist: LivePlaylist, of source: LiveSource) {
+        watch(channel, in: LiveLineup(title: source.name, channels: playlist.channels),
+              guide: LiveGuide.forPlaylist(source, named: playlist.guide, channels: playlist.channels, in: self), source: source)
+    }
+}
+
+/// The channels watched lately, at the top of the Live page: one tap plays, with no playlist to choose first (#10028,
+/// #9753). The channel is found again in its playlist as that loads now, so the player switches through the whole playlist;
+/// a playlist that takes too long, or no longer lists it, leaves the kept address and the other recent channels.
+struct RecentLiveRow: View {
+    @Environment(Store.self) private var store
+    @State private var opening: String?
+    @State private var task: Task<Void, Never>?
+    #if os(tvOS)
+    private static let width: CGFloat = 400, spacing: CGFloat = 32
+    #else
+    private static let width: CGFloat = 188, spacing: CGFloat = 10
+    #endif
+
+    var body: some View {
+        let recents = store.recentLive
+        if !recents.isEmpty {
+            VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+                HStack(alignment: .firstTextBaseline) {
+                    SectionHeader(title: L10n.text("Recent Channels"))
+                    Spacer(minLength: 12)
+                    Button(L10n.text("Clear")) { withAnimation(ContinuousMotion.settle) { store.removeRecentLive() } }
+                        .buttonStyle(.plain).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("live.recent.clear")
+                }
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: Self.spacing) {
+                        ForEach(recents, id: \.channel.id) { recent in
+                            Button { open(recent) } label: {
+                                RecentLiveCard(channel: recent.channel, place: place(of: recent), opening: opening == recent.channel.id)
+                                    .frame(width: Self.width)
+                            }
+                            .tileButton()
+                            .contextMenu {
+                                Button(role: .destructive) { withAnimation(ContinuousMotion.rows) { store.removeRecentLive(recent.channel) } } label: {
+                                    Label(L10n.text("Remove"), menuIcon: "trash")
+                                }
+                            }
+                            .accessibilityIdentifier("live.recent.\(recent.channel.name)")
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .scrollClipDisabled()
+            }
+            .tvFocusSection()
+            .transition(ContinuousMotion.panelTransition)
+            .onDisappear { task?.cancel(); opening = nil }
+        }
+    }
+
+    private func place(of recent: LastLiveChannel) -> String {
+        store.liveSources.first { $0.id == recent.source }.map { LiveSourceCard.split($0.name).title } ?? recent.channel.displayGroup
+    }
+
+    private func open(_ recent: LastLiveChannel) {
+        task?.cancel()
+        guard let source = store.liveSources.first(where: { $0.id == recent.source }) else { opening = nil; return store.watch(recent.channel, on: .recents) }
+        opening = recent.channel.id
+        task = Task {
+            let playlist = await Self.playlist(source, within: .seconds(4))
+            guard !Task.isCancelled else { return }
+            opening = nil
+            guard store.playing == nil else { return }
+            if let playlist, let found = recent.match(in: playlist.channels) {
+                store.watch(found, from: playlist, of: source)
+            } else {
+                store.watch(recent.channel, on: .recents)
+            }
+        }
+    }
+
+    private static func playlist(_ source: LiveSource, within limit: Duration) async -> LivePlaylist? {
+        await withTaskGroup(of: LivePlaylist?.self) { group in
+            group.addTask { try? await HTTPClient().playlist(source) }
+            group.addTask { try? await Task.sleep(for: limit); return nil }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+}
+
+private struct RecentLiveCard: View {
+    @Environment(\.isFocused) private var isFocused
+    let channel: Channel
+    let place: String
+    let opening: Bool
+    #if os(tvOS)
+    private var focused: Bool { isFocused }
+    private let padding: CGFloat = 18, radius: CGFloat = 28
+    #else
+    private let focused = false
+    private let padding: CGFloat = 10, radius: CGFloat = 16
+    #endif
+    var body: some View {
+        HStack(spacing: padding) {
+            ChannelLogo(channel: channel, size: 40)
+                .overlay {
+                    if opening {
+                        ZStack { Color.black.opacity(0.45); ProgressView().tint(.white).appControlSize(.small) }
+                            .clipShape(RoundedRectangle(cornerRadius: 40 * 0.28, style: .continuous))
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeOut(duration: 0.2), value: opening)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(channel.displayName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    .foregroundStyle(focused ? Color.black : Color.primary)
+                Text(place).font(.caption).lineLimit(1)
+                    .foregroundStyle(focused ? Color.black.opacity(0.6) : Color.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(padding)
+        .background { TileSurface(focused: focused, radius: radius) }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -202,7 +362,10 @@ struct LiveSourceGrid: View {
     }
 
     private func playlistSection(_ title: String, _ playlists: [LiveSource]) -> some View {
-        let folded = collapsed.contains(title)
+        // Folding is the Live tab's, where the heading that unfolds it shows. Watch Now lists the playlists
+        // untitled (`titled: false`): honouring the fold there hid every imported playlist with no way to
+        // bring it back from that page, leaving only the built-in platforms (#4341).
+        let folded = titled && collapsed.contains(title)
         return VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             if titled {
                 Button {
@@ -226,6 +389,7 @@ struct LiveSourceGrid: View {
                         RouteLink { ChannelListView(source: source) } label: { LiveSourceCard(source: source) }.tileButton()
                             .contextMenu {
                                 hideButton(source)
+                                playlistLinkItems(source)
                                 if let entry = store.playlistSubscription(source) {
                                     Button(role: .destructive) { removing = (source, entry) } label: {
                                         Label(L10n.text("Remove Playlist"), menuIcon: "trash")
@@ -236,6 +400,28 @@ struct LiveSourceGrid: View {
                 }
             }
         }.tvFocusSection()
+    }
+
+    /// Copy Link and Share Link for a playlist that lives at a web address (#10229). A playlist imported as a file has
+    /// no address to hand to anyone, so it gets neither.
+    @ViewBuilder private func playlistLinkItems(_ source: LiveSource) -> some View {
+        #if !os(tvOS)
+        // Nor has one its plugin serves on this device (127.0.0.1).
+        if let scheme = source.url.scheme?.lowercased(), scheme == "http" || scheme == "https", source.spider == nil,
+           let host = source.url.host?.lowercased(), host != "localhost", host != "::1", !host.hasPrefix("127.") {
+            Button {
+                #if os(iOS)
+                UIPasteboard.general.url = source.url
+                #elseif os(macOS)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(source.url.absoluteString, forType: .string)
+                #endif
+            } label: {
+                Label(L10n.text("Copy Link"), menuIcon: "doc.on.doc")
+            }
+            ShareLink(item: source.url) { Label(L10n.text("Share Link"), menuIcon: "square.and.arrow.up") }
+        }
+        #endif
     }
 
     private func hideButton(_ source: LiveSource) -> some View {
@@ -794,8 +980,15 @@ private struct TVGuideCategoryStyle: ButtonStyle {
 
 struct FavoritesView: View {
     @Environment(Store.self) private var store
-    /// The kind the chips show alone, e.g. only live channels (#480), or one of the viewer's folders as
-    /// `folder:<id>` (#1540); empty shows every kind. An older build reads a folder's value as no kind: everything.
+    /// The comic favorites and the bookshelf, kept in their own stores as Discover's movies are
+    /// (#6854): they show here too, so every saved title is on the one page (#9080, #6858).
+    @State private var mangaStore = MangaStore.shared
+    @State private var novelStore = NovelStore.shared
+    /// The book a bookshelf card opened, for its reader.
+    @State private var reading: NovelReading?
+    /// The kind the chips show alone, e.g. only live channels (#480), one of the viewer's folders as
+    /// `folder:<id>` (#1540), or the comics or the bookshelf as `manga` / `novels`; empty shows
+    /// everything. An older build reads a folder's or a shelf's value as no kind: everything.
     @AppStorage("favoritesFilter") private var filterKind = ""
     /// What the page's search looks for (#7271).
     @State private var query = ""
@@ -823,9 +1016,38 @@ struct FavoritesView: View {
         return store.videoPlaylists.playlist(id: String(filterKind.dropFirst(Self.playlistPrefix.count)))
     }
     private static let playlistPrefix = "playlist:"
-    /// Nothing to show: no favorites, no Discover movies asked for, and no video playlist.
+    /// Not while their own section is hidden: with no source left for it, or where the app has none.
+    private var hasManga: Bool { !store.hiddenSections.contains(.manga) && !mangaStore.favorites.isEmpty }
+    private var hasNovels: Bool { !store.hiddenSections.contains(.novels) && !novelStore.shelf.isEmpty }
+    /// The comics alone, or the bookshelf alone, while either has anything on it; else everything,
+    /// so the page is never empty.
+    private var mangaOnly: Bool { filterKind == "manga" && hasManga }
+    private var novelsOnly: Bool { filterKind == "novels" && hasNovels }
+    /// Nothing to show: no favorites, no Discover movies asked for, no video playlist, and neither
+    /// shelf has anything on it.
     private var isEmpty: Bool {
-        store.visibleFavorites.isEmpty && (!showsDiscoverMovies || store.followedTitles.titles.isEmpty) && store.videoPlaylists.playlists.isEmpty
+        store.visibleFavorites.isEmpty && (!showsDiscoverMovies || store.followedTitles.titles.isEmpty)
+            && store.videoPlaylists.playlists.isEmpty && !hasManga && !hasNovels
+    }
+    /// The comic favorites the page shows: with everything, or alone under their chip; in no folder
+    /// or playlist, and not while selecting, as Discover's movies aren't. The search finds them by
+    /// title or author, as typed or by pinyin, as their own page's does (#7271).
+    private var mangaFavorites: [MangaLibrary.Favorite] {
+        guard hasManga, !selecting, folder == nil, playlist == nil, filter == nil || mangaOnly, !novelsOnly else { return [] }
+        let favorites = mangaStore.favoritesByUpdates
+        let typed = SourceNameMatch.Query(query)
+        guard !typed.isEmpty else { return favorites }
+        SourceNameMatch.warm(favorites.flatMap { [$0.comic.title, $0.comic.subtitle] })
+        return favorites.filter { SourceNameMatch.matches(typed, $0.comic.title) || SourceNameMatch.matches(typed, $0.comic.subtitle) }
+    }
+    /// The bookshelf the page shows, on the same terms as the comics.
+    private var shelfBooks: [NovelLibrary.ShelfBook] {
+        guard hasNovels, !selecting, folder == nil, playlist == nil, filter == nil || novelsOnly, !mangaOnly else { return [] }
+        let shelf = NovelLibrary.shown(novelStore.shelf)
+        let typed = SourceNameMatch.Query(query)
+        guard !typed.isEmpty else { return shelf }
+        SourceNameMatch.warm(shelf.flatMap { [$0.book.name, $0.book.author] })
+        return shelf.filter { SourceNameMatch.matches(typed, $0.book.name) || SourceNameMatch.matches(typed, $0.book.author) }
     }
     /// The chosen kind while there are favorites of it; else everything, so the page is never empty.
     private var filter: FavoriteKind? {
@@ -852,7 +1074,7 @@ struct FavoritesView: View {
         return dates
     }
     private func shows(_ kind: FavoriteKind, in shelf: [FavoriteItem]) -> Bool {
-        (filter == nil || filter == kind) && shelf.contains { $0.kind == kind }
+        !mangaOnly && !novelsOnly && (filter == nil || filter == kind) && shelf.contains { $0.kind == kind }
     }
     /// Whether the movies starred on Discover show here too (#6854). Off by default: then this page is as it was.
     @StoredSetting("favorites.discoverMovies") private var showsDiscoverMovies = false
@@ -860,7 +1082,8 @@ struct FavoritesView: View {
     /// when the viewer asks for them they show with everything, and with Films, which is what they are (#6854). They
     /// are in no folder.
     private var movies: [FollowedTitle] {
-        guard showsDiscoverMovies, !selecting, folder == nil, playlist == nil, filter == nil || filter == .video else { return [] }
+        guard showsDiscoverMovies, !selecting, folder == nil, playlist == nil, !mangaOnly, !novelsOnly,
+              filter == nil || filter == .video else { return [] }
         let titles = store.followedTitles.titles
         let typed = SourceNameMatch.Query(query)
         guard !typed.isEmpty else { return titles }
@@ -884,6 +1107,8 @@ struct FavoritesView: View {
             } else {
                 let shelf = shelf()
                 let movies = movies
+                let manga = mangaFavorites
+                let books = shelfBooks
                 ScrollView {
                     VStack(alignment: .leading, spacing: Layout.sectionSpacing) {
                         if let error = store.favorites.persistenceError {
@@ -895,7 +1120,7 @@ struct FavoritesView: View {
                             // A playlist shows only its own entries, in their order, favorites or not.
                             VideoPlaylistSection(playlist: playlist, rename: renamePlaylist(playlist)) { filterKind = "" }
                         } else {
-                            if shelf.isEmpty && movies.isEmpty {
+                            if (shelf.isEmpty || mangaOnly || novelsOnly) && movies.isEmpty && manga.isEmpty && books.isEmpty {
                                 if !query.isEmpty {
                                     EmptyResults.search(query)
                                 } else if folder != nil {
@@ -903,21 +1128,37 @@ struct FavoritesView: View {
                                                  message: L10n.text("Add favorites to this folder from their menus."))
                                 }
                             }
-                            if shows(.live, in: shelf) { liveSection(shelf) }
-                            if shows(.video, in: shelf) { filmSection(shelf) }
-                            if !movies.isEmpty { movieSection(movies) }
-                            if shows(.episode, in: shelf) { episodeSection(shelf) }
-                            if shows(.music, in: shelf) { musicSection(shelf) }
-                            if shows(.cloud, in: shelf) { cloudSection(shelf) }
+                            // As one block: section by section, a grid jumped to its place while its heading slid there.
+                            VStack(alignment: .leading, spacing: Layout.sectionSpacing) {
+                                if shows(.live, in: shelf) { liveSection(shelf) }
+                                if shows(.video, in: shelf) { filmSection(shelf) }
+                                if !movies.isEmpty { movieSection(movies) }
+                                if shows(.episode, in: shelf) { episodeSection(shelf) }
+                                if shows(.music, in: shelf) { musicSection(shelf) }
+                                if shows(.cloud, in: shelf) { cloudSection(shelf) }
+                                if !manga.isEmpty { mangaSection(manga) }
+                                if !books.isEmpty { novelSection(books) }
+                            }
+                            .id(filterKind)
+                            .transition(ContinuousMotion.panelTransition)
                         }
                     }
+                    // Another chip: what it leaves out goes before what it shows comes in.
+                    .animation(ContinuousMotion.settle, value: filterKind)
                     .pageContainer()
                 }
-                .catalogSearchable(text: $query, prompt: L10n.text("Search Favorites"))
+                .browseSearchable(text: $query, prompt: L10n.text("Search Favorites"))
             }
         }
         .screenBackdrop()
         .tabTitle(L10n.text("Favorites"))
+        .shelfReader($reading)
+        // The shelves' new-chapter checks, as their own pages start them; each waits its own
+        // interval, so opening this page doesn't ask every source again.
+        .onAppear {
+            if hasManga { mangaStore.checkUpdates() }
+            if hasNovels { novelStore.checkShelf() }
+        }
         .task(id: sort == .type ? store.favorites.revision : -1) { await findTypes() }
         #if !os(tvOS)
         .toolbar {
@@ -1096,14 +1337,16 @@ struct FavoritesView: View {
         .pickerStyle(.inline)
     }
 
-    /// One chip per kind that has favorites, with the sections' own names, then one per folder (#1540). Apple TV leads
+    /// One chip per kind that has favorites, with the sections' own names, then the comics and the
+    /// bookshelf while either has anything on it, then one per folder (#1540). Apple TV leads
     /// with the order, which its page has no bar for.
     @ViewBuilder private var filterBar: some View {
         let folders = store.favorites.folders
         #if os(tvOS)
         let shown = true
         #else
-        let shown = store.visibleKinds.count > 1 || !folders.isEmpty || !store.videoPlaylists.playlists.isEmpty
+        let shelves = (!hasManga ? 0 : 1) + (!hasNovels ? 0 : 1)
+        let shown = store.visibleKinds.count + shelves > 1 || !folders.isEmpty || !store.videoPlaylists.playlists.isEmpty
         #endif
         if shown {
             ChipRow {
@@ -1115,12 +1358,21 @@ struct FavoritesView: View {
                         }
                         .controlButton()
                         #endif
-                        Chip(title: L10n.text("All"), selected: filter == nil && folder == nil && playlist == nil) { filterKind = "" }
+                        Chip(title: L10n.text("All"),
+                             selected: filter == nil && folder == nil && playlist == nil && !mangaOnly && !novelsOnly) { filterKind = "" }
                         if store.visibleKinds.count > 1 {
                             ForEach(store.visibleKinds, id: \.self) { kind in
                                 Chip(title: title(kind), selected: filter == kind) { filterKind = kind.rawValue }
                                     .accessibilityIdentifier("favorites.filter.\(kind.rawValue)")
                             }
+                        }
+                        if hasManga {
+                            Chip(title: L10n.text("Manga"), selected: mangaOnly) { filterKind = "manga" }
+                                .accessibilityIdentifier("favorites.filter.manga")
+                        }
+                        if hasNovels {
+                            Chip(title: L10n.text("Novels"), selected: novelsOnly) { filterKind = "novels" }
+                                .accessibilityIdentifier("favorites.filter.novels")
                         }
                         ForEach(folders) { item in
                             Chip(title: item.name, selected: folder?.id == item.id, symbol: "folder") {
@@ -1304,6 +1556,42 @@ struct FavoritesView: View {
         .tvFocusSection()
     }
 
+    /// The comic favorites (#9080), as their own page's grid draws them: new chapters first and
+    /// badged, removal on a long press.
+    private func mangaSection(_ favorites: [MangaLibrary.Favorite]) -> some View {
+        let remaining = MangaProgressText.remainingCounts()
+        return VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+            SectionHeader(title: L10n.text("Manga"))
+            LazyVGrid(columns: MangaLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
+                ForEach(favorites) { favorite in
+                    MangaComicLink(comic: favorite.comic, caption: MangaProgressText.updates([favorite.comic])[favorite.id],
+                                   showsSource: true, newChapters: mangaStore.newChapters(favorite.comic),
+                                   remainingChapters: remaining[favorite.id] ?? 0)
+                        .contextMenu {
+                            Button(L10n.text("Remove from Favorites"), systemImage: "heart.slash", role: .destructive) {
+                                withAnimation(ContinuousMotion.rows) { mangaStore.toggleFavorite(favorite.comic) }
+                            }
+                        }
+                }
+            }
+        }
+        .tvFocusSection()
+    }
+
+    /// The bookshelf (#9080), as its own page draws it: a tap opens the reader where reading
+    /// stopped, a long press offers the book's page and removal.
+    private func novelSection(_ books: [NovelLibrary.ShelfBook]) -> some View {
+        VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+            SectionHeader(title: L10n.text("Novels"))
+            LazyVGrid(columns: NovelLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
+                ForEach(books) { entry in
+                    NovelShelfBookLink(entry: entry, reading: $reading)
+                }
+            }
+        }
+        .tvFocusSection()
+    }
+
     private func cloudSection(_ shelf: [FavoriteItem]) -> some View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             SectionHeader(title: L10n.text("Cloud Files"))
@@ -1470,6 +1758,8 @@ private struct FavoriteCloudRow: View {
 struct ChannelLogo: View {
     let channel: Channel
     var size: CGFloat = 50
+    /// Shortcuts can show an already cached logo but never load an uncached one.
+    var cachedOnly = false
     private static let palette: [[Color]] = [
         [Brand.cyan, Color(red: 0.05, green: 0.36, blue: 0.75)], [Brand.indigo, Color(red: 0.20, green: 0.22, blue: 0.62)],
         [Brand.teal, Color(red: 0.04, green: 0.42, blue: 0.55)], [Color(red: 0.62, green: 0.50, blue: 1.0), Color(red: 0.32, green: 0.18, blue: 0.62)],
@@ -1479,15 +1769,25 @@ struct ChannelLogo: View {
         Self.palette[channel.name.unicodeScalars.reduce(0) { $0 &+ Int($1.value) } % Self.palette.count]
     }
     @State private var loaded: ChannelLogoArt?
+    @StoredSetting(ChannelLogoAddress.key) private var logoAddress = ""
+    /// The playlist's own logo, then, for a playlist's channel, where the viewer's logo address may have one (#6846).
+    private var addresses: [URL] {
+        let own = channel.logo.map { [$0] } ?? []
+        guard !logoAddress.isEmpty, !LiveCatalog.isRoom(channel.url) else { return own }
+        return own + ChannelLogoAddress.addresses(for: channel.name, typed: logoAddress)
+    }
     /// The loaded logo or, until it arrives, the one already decoded for this address, so a row made again draws it at once.
-    private var art: ChannelLogoArt? {
-        if let loaded, loaded.url == channel.logo { return loaded }
-        return channel.logo.flatMap(ChannelLogoArt.cached)
+    private func art(_ addresses: [URL]) -> ChannelLogoArt? {
+        if let loaded, addresses.contains(loaded.url) { return loaded }
+        return addresses.lazy.compactMap(ChannelLogoArt.cached).first
     }
     var body: some View {
         #if os(tvOS)
         let size: CGFloat = 72
         #endif
+        let addresses = self.addresses
+        let art = self.art(addresses)
+        let shown = art?.url
         ZStack {
             LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
             Text(String(channel.name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
@@ -1499,12 +1799,55 @@ struct ChannelLogo: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-        .task(id: channel.logo) {
-            guard let url = channel.logo, art == nil else { return }
-            loaded = await ChannelLogoArt.load(url)
+        .task(id: addresses) {
+            // A logo from further down the list shows meanwhile, but the ones before it are still tried: the playlist's
+            // own takes its place once it loads again.
+            guard !cachedOnly, shown != addresses.first else { return }
+            for url in addresses where !ChannelLogoArt.isMissing(url) {
+                if let found = ChannelLogoArt.cached(url) { loaded = found; return }
+                if let found = await ChannelLogoArt.load(url) { loaded = found; return }
+                guard !Task.isCancelled else { return }
+                // The playlist's own logo is asked for again on each visit, as before.
+                if url != channel.logo { ChannelLogoArt.setMissing(url) }
+            }
         }
     }
 }
+
+#if !os(tvOS)
+/// Settings › Live TV › Channel Logo Address (#6846): the address, typed in an alert as a playlist's guide address is.
+struct ChannelLogoAddressRow: View {
+    @StoredSetting(ChannelLogoAddress.key) private var address = ""
+    @State private var editing = false
+    @State private var text = ""
+
+    private var status: String {
+        if address.isEmpty { return L10n.text("Off") }
+        guard let template = ChannelLogoAddress.template(address) else { return L10n.text("The address needs http(s) and {name} in it.") }
+        return URL(string: template.replacingOccurrences(of: "{name}", with: "name"))?.host() ?? template
+    }
+
+    var body: some View {
+        Button { text = address; editing = true } label: {
+            FormLabel(symbol: "photo.fill", tint: .orange, title: L10n.text("Channel Logo Address"), subtitle: status)
+                .foregroundStyle(.primary)
+        }
+        .accessibilityIdentifier("settings.liveLogoAddress")
+        .alert(L10n.text("Channel Logo Address"), isPresented: $editing) {
+            TextField("https://…/{name}.png", text: $text)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+            Button(L10n.text("Save")) { address = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.text("For channels whose playlist gives no logo: an address with {name} where the channel's name goes. Leave it empty to look nothing up."))
+        }
+    }
+}
+#endif
 
 /// A channel's logo and the plate it sits on: light grey, or dark grey for a light logo with a transparent background,
 /// whose white lettering vanished on the light plate (#3643).
@@ -1516,6 +1859,12 @@ struct ChannelLogoArt {
 
     /// NSCache is safe from any thread; the tone is worked out once per logo.
     private nonisolated(unsafe) static let tones = NSCache<NSURL, NSNumber>()
+
+    /// Addresses that had no logo, and when they were asked: a logo address has none for many channels, and a list
+    /// would ask for them again each time a row comes on screen.
+    private static let missing = OSAllocatedUnfairLock(initialState: [URL: Date]())
+    static func isMissing(_ url: URL) -> Bool { missing.withLock { $0[url].map { Date().timeIntervalSince($0) < 600 } ?? false } }
+    static func setMissing(_ url: URL) { missing.withLock { $0[url] = Date() } }
 
     static func cached(_ url: URL) -> ChannelLogoArt? {
         guard let image = PosterPalette.cachedImage(url), let light = tones.object(forKey: url as NSURL) else { return nil }
@@ -1538,6 +1887,8 @@ struct ChannelCard: View {
     let channel: Channel
     /// Whether the card shows if the channel is on the air: the Favorites page does, where a room can be off.
     var showsStatus = false
+    /// The live home shortcuts are a local list, without background response, guide or preview requests.
+    var shortcut = false
     /// How the card plays its channel, when it is one of a list to switch through (#1010).
     var play: ((Channel) -> Void)? = nil
     var body: some View {
@@ -1548,28 +1899,34 @@ struct ChannelCard: View {
                 if let play { play(channel) } else { store.playing = channel }
             } label: {
                 HStack(spacing: 14) {
-                    ChannelLogo(channel: channel)
+                    ChannelLogo(channel: channel, cachedOnly: shortcut)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
                             Text(channel.displayName).font(.headline).foregroundStyle(.primary).lineLimit(1)
                             // How quickly it answers, with Response Times on (#3843).
-                            ChannelResponseBadge(channel: channel).font(.caption2).foregroundStyle(.secondary)
+                            if !shortcut { ChannelResponseBadge(channel: channel).font(.caption2).foregroundStyle(.secondary) }
                         }
                         HStack(spacing: 0) {
                             // On the air or not, for a live room on the Favorites page.
-                            if showsStatus, LiveStatusProbe.probes(channel) { LiveStatusBadge(channel: channel) }
-                            // What's on now, when the playlist has a guide (#802).
-                            NowOnText(channel: channel, otherwise: channel.displayGroup).lineLimit(1)
+                            if shortcut {
+                                Text(channel.displayGroup).lineLimit(1)
+                            } else {
+                                if showsStatus, LiveStatusProbe.probes(channel) { LiveStatusBadge(channel: channel) }
+                                // What's on now, when the playlist has a guide (#802).
+                                NowOnText(channel: channel, otherwise: channel.displayGroup).lineLimit(1)
+                            }
                         }
                         .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }.rowCardButton()
-            ProgrammeCatchupButton(channel: channel) { replay in
-                if let play { play(replay) } else { store.playing = replay }
+            if !shortcut {
+                ProgrammeCatchupButton(channel: channel) { replay in
+                    if let play { play(replay) } else { store.playing = replay }
+                }
+                .labelStyle(.iconOnly).buttonStyle(.plain).frame(width: 44, height: 44)
             }
-            .labelStyle(.iconOnly).buttonStyle(.plain).frame(width: 44, height: 44)
             Button { if drag?.active != true { store.toggleFavorite(channel) } } label: {
                 Image(systemName: favorite ? "heart.fill" : "heart")
                     .font(.title3).foregroundStyle(favorite ? Brand.rose : .secondary)
@@ -1583,6 +1940,7 @@ struct ChannelCard: View {
         .contentPanel()
         #if os(iOS)
         // Not in a strip that reorders by dragging: there a long press starts a drag.
+        // Favorite Channels on the Live TV page are shortcuts too, and get the same long-press preview and menu (#10539).
         .modifier(ChannelPreviewMenu(channel: channel, enabled: drag == nil) {
             if let play { play(channel) } else { store.playing = channel }
         })
@@ -1602,18 +1960,28 @@ struct ChannelCard: View {
 struct LiveSourcesEditor: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @StoredSetting(FavoriteChannelShortcuts.key) private var showsFavoriteChannels = false
     /// False when the page is pushed, as from the Sources tab: a NavigationStack of its own inside a pushed page drew
     /// only a yellow warning sign, and the tab's stack then pushed blank pages until the app was quit (#3689). Pushed,
     /// it leaves Done out too, as Back takes the viewer out. No default, so every caller says which it is.
     private let presented: Bool
-    init(presented: Bool) { self.presented = presented }
+    /// Opened to add a playlist: the add sheet comes up with the page, once.
+    private let adds: Bool
+    init(presented: Bool, adds: Bool = false) { self.presented = presented; self.adds = adds }
     @State private var removing: SubscriptionEntry?
+    #if !os(tvOS)
+    /// A playlist added as its own subscription being renamed here (#7947), and the name being typed. Not on Apple TV, whose
+    /// pushed pages hang with an alert: Settings › Subscriptions renames it there.
+    @State private var renaming: SubscriptionEntry?
+    @State private var renameDraft = ""
+    #endif
     /// The page this is to `ImportConflictDialog`: a question about a picked file's name shows here only (#1682).
     @State private var conflictPresenter = UUID()
     /// Groups folded away in the Hide or Show Live TV list, by section id, like Hide or Show Sources (#5568).
     @State private var collapsed = Set<String>()
     #if os(iOS)
     @State private var adding = false
+    @State private var offeredAdd = false
     #endif
     #if !os(tvOS)
     @State private var choosesFile = false
@@ -1636,6 +2004,11 @@ struct LiveSourcesEditor: View {
         #if os(tvOS)
         TVSettingsSubpage(symbol: "eye.slash", title: L10n.text("Hide or Show Live TV"),
                           subtitle: L10n.text("Ticked platforms and playlists show in Live TV and Watch Now.")) {
+            TVSettingsSection(title: L10n.text("Live TV")) {
+                TVSettingsToggle(title: L10n.text("Favorite Channels"), isOn: $showsFavoriteChannels)
+                    .settingsSwitch()
+                    .accessibilityIdentifier("live.edit.favoriteChannels")
+            }
             ForEach(sections, id: \.id) { section in
                 TVSettingsSection(title: section.title) {
                     ForEach(section.sources) { source in
@@ -1684,6 +2057,11 @@ struct LiveSourcesEditor: View {
             } footer: {
                 Text(L10n.text("Built-in platforms and a subscription's playlists can't be deleted, only hidden. A playlist added as its own subscription can be removed here."))
             }
+            Section(L10n.text("Live TV")) {
+                Toggle(L10n.text("Favorite Channels"), isOn: $showsFavoriteChannels)
+                    .settingsSwitch()
+                    .accessibilityIdentifier("live.edit.favoriteChannels")
+            }
             ForEach(sections, id: \.id) { section in
                 let hidden = section.sources.filter { !shown($0) }
                 let folded = collapsed.contains(section.id)
@@ -1729,6 +2107,7 @@ struct LiveSourcesEditor: View {
             }
         }
         .confirmationDialog(removeTitle, isPresented: removingShown, titleVisibility: .visible) { removeActions } message: { removeMessage }
+        .background { renameAlert }
         .copyingFileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
             store.importConflicts.start(conflictPresenter) { await store.importSubscriptionFiles(result, presenter: conflictPresenter) }
         }
@@ -1736,6 +2115,7 @@ struct LiveSourcesEditor: View {
         .importConflictDialog(presenter: conflictPresenter)
         #if os(iOS)
         .sheet(isPresented: $adding) { AddSubscriptionSheet() }
+        .task { if adds, !offeredAdd { offeredAdd = true; adding = true } }
         #endif
     }
     #endif
@@ -1747,6 +2127,15 @@ struct LiveSourcesEditor: View {
     private var removeMessage: some View { Text(L10n.text("It was added as a subscription of its own, so the subscription is removed too.")) }
 
     #if !os(tvOS)
+    /// Renaming writes the subscription's name, as its settings page does; empty brings back its own title.
+    private var renameAlert: some View {
+        Color.clear.alert(L10n.text("Rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField(L10n.text("Name"), text: $renameDraft)
+            Button(L10n.text("Cancel"), role: .cancel) {}
+            Button(L10n.text("Rename")) { if let renaming { store.renameSubscription(renaming, to: renameDraft) } }
+        }
+    }
+
     private func row(_ source: LiveSource) -> some View {
         let isShown = shown(source)
         let entry = store.playlistSubscription(source)
@@ -1776,6 +2165,7 @@ struct LiveSourcesEditor: View {
         }
         .contextMenu {
             if let entry {
+                Button { renaming = entry; renameDraft = entry.name } label: { Label(L10n.text("Rename"), menuIcon: "pencil") }
                 Button(role: .destructive) { removing = entry } label: { Label(L10n.text("Remove Playlist"), menuIcon: "trash") }
             }
         }
