@@ -121,6 +121,7 @@ extension AppSection {
         case .settings, .more: Color(white: 0.56)
         case .incognito: Color(red: 0.42, green: 0.40, blue: 0.62)
         case .festival: Color(red: 0.90, green: 0.22, blue: 0.27)
+        case .activity1, .activity2, .activity3: activityLook.tint
         }
     }
 }
@@ -147,6 +148,7 @@ extension AppSection {
         case .settings, .more: "k-settings-gray"
         case .incognito: "k-eye-off-violet"
         case .festival: "k-gift-red"
+        case .activity1, .activity2, .activity3: activityLook.kubai
         }
     }
 

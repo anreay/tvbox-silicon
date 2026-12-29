@@ -172,7 +172,7 @@ private struct RecapTVFilm: View {
 
     @ViewBuilder private func picture(_ scene: Scene) -> some View {
         switch scene {
-        case .title: RecapTVTitle(year: year, name: Audience.Person.me?.shownName ?? "")
+        case .title: RecapTVTitle(year: year, name: "")
         case .top: RecapTVTop(titles: top, index: min(item, top.count - 1))
         case .wall:
             RecapTVLanes(posters: posters)

@@ -31,7 +31,7 @@ enum DiscoverUpcoming {
 
     #if os(tvOS)
     @MainActor static func entry(_ item: TMDBCatalog.Item) -> DiscoverTVNativeShelf.Entry {
-        DiscoverTVNativeShelf.Entry(key: item.key, title: item.displayName, detail: caption(item), image: item.poster, faces: .work(item.key))
+        DiscoverTVNativeShelf.Entry(key: item.key, title: item.displayName, detail: caption(item), image: item.poster)
     }
     #endif
 }

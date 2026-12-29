@@ -98,7 +98,6 @@ struct AssistantServerView: View {
                 TVSettingsSection(title: L10n.text("MCP Server"), footer: reach + "\n" + networkNote) {
                     TVSettingsToggle(title: L10n.text("Connect from Anywhere"), isOn: fromAnywhere)
                     if server.usesRelay { TVSettingsToggle(title: L10n.text("Cloudflare Tunnel"), isOn: throughCloudflare) }
-                    if server.usesRelay, needsSignIn { TVSettingsLink(title: L10n.text("Sign In to Yingxia")) { AccountView() } }
                     TVSettingsAction(title: L10n.text("New Key")) { server.renewKey() }
                 }
             }
